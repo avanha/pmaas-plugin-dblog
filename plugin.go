@@ -16,6 +16,7 @@ import (
 	"github.com/avanha/pmaas-plugin-dblog/internal/common"
 	"github.com/avanha/pmaas-plugin-dblog/internal/http"
 	"github.com/avanha/pmaas-plugin-dblog/internal/reader"
+	"github.com/avanha/pmaas-plugin-dblog/internal/runrecord"
 	"github.com/avanha/pmaas-plugin-dblog/internal/schema"
 	"github.com/avanha/pmaas-plugin-dblog/internal/trackableWrapper"
 	"github.com/avanha/pmaas-plugin-dblog/internal/writer"
@@ -45,6 +46,8 @@ type plugin struct {
 	writersWg            sync.WaitGroup
 	writeRequestQueue    *queue.RequestQueue[writer.Request]
 	readDb               *sql.DB
+	restoreLimiter       *reader.Limiter
+	runRecorder          *runrecord.Recorder
 	stopEvents           chan func()
 	httpHandler          *http.Handler
 	statusStarted        bool
@@ -90,6 +93,7 @@ func (p *plugin) Start() {
 	p.ctx, p.cancelFn = context.WithCancel(context.Background())
 	p.startWriters()
 	p.openReadPool()
+	p.startRunRecord()
 	p.registerEventHandlers()
 	p.scanCurrentEntities()
 	p.statusStarted = true
@@ -98,6 +102,9 @@ func (p *plugin) Start() {
 
 func (p *plugin) Stop() chan func() {
 	p.log.Info("stopping")
+
+	// The stop of the run has to be written while the writers can still write.
+	p.recordRunStop()
 
 	// Cancels the context which will stop db writers
 	p.cancelFn()
@@ -247,6 +254,21 @@ func (p *plugin) startWriters() {
 // so that a slow query can never hold up writing.
 const readPoolMaxConnections = 4
 
+// restoreMaxQueries is how many of the read pool's connections the queries that restore entities' state may use at
+// once, and restoreMaxBackgroundQueries how many of those may be background restores. The rest of the pool, and at
+// least one of the restore places, are for everything else, such as a page asking for a graph.
+const (
+	restoreMaxQueries           = 2
+	restoreMaxBackgroundQueries = 1
+)
+
+// runRecordTimeout bounds each round trip to the writer when the run is recorded.
+const runRecordTimeout = 10 * time.Second
+
+// runRecordStopTimeout bounds how long a stop waits for the record of the run to be written. The stop is written once
+// at shutdown, so it must not hold the shutdown up for long when the database is not answering.
+const runRecordStopTimeout = 3 * time.Second
+
 // openReadPool opens the connection pool that history queries use. Opening is lazy, so a database that is down does
 // not stop the plugin from starting; queries just fail until it is back.
 func (p *plugin) openReadPool() {
@@ -261,6 +283,45 @@ func (p *plugin) openReadPool() {
 	db.SetMaxIdleConns(readPoolMaxConnections)
 	db.SetConnMaxIdleTime(5 * time.Minute)
 	p.readDb = db
+	p.restoreLimiter = reader.NewLimiter(restoreMaxQueries, restoreMaxBackgroundQueries)
+}
+
+// startRunRecord records the start of this run of the server, in the background, since it waits for the writer.
+func (p *plugin) startRunRecord() {
+	if p.writeRequestQueue == nil {
+		p.log.Warn("the start of the run is not recorded, because the write request queue is not available")
+		return
+	}
+
+	// The time is when this plugin started, which is a little after the process did.
+	recorder, err := runrecord.New(logging.For(p.container, "runrecord"), p.pollerWriteRequestHandlerFn, time.Now())
+
+	if err != nil {
+		p.log.Error("unable to record the run", "error", err)
+		return
+	}
+
+	p.runRecorder = recorder
+
+	p.pollers.Go(func() {
+		if err := recorder.RecordStart(runRecordTimeout); err != nil {
+			p.log.Warn("unable to record the start of the run", "error", err)
+		}
+	})
+}
+
+// recordRunStop records the clean stop of this run of the server. It blocks for a moment, on the plugin goroutine, and
+// only for as long as the writer takes to answer.
+func (p *plugin) recordRunStop() {
+	if p.runRecorder == nil {
+		return
+	}
+
+	if err := p.runRecorder.RecordStop(runRecordStopTimeout); err != nil {
+		p.log.Warn("unable to record the stop of the run", "error", err)
+	}
+
+	p.runRecorder = nil
 }
 
 func (p *plugin) closeReadPool() {
@@ -289,7 +350,7 @@ func (p *plugin) newHistoryRepo(entityId string, trackingConfig tracking.Config)
 		return nil
 	}
 
-	historyReader, err := reader.New(p.readDb, reader.Postgres{}, entitySchema, reader.Options{})
+	historyReader, err := reader.New(p.readDb, reader.Postgres{}, entitySchema, reader.Options{Limiter: p.restoreLimiter})
 
 	if err != nil {
 		p.log.Warn("entity will not be given history", "entity", entityId, "error", err)

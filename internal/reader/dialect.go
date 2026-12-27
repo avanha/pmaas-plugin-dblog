@@ -3,8 +3,11 @@
 package reader
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/lib/pq"
 )
 
 // Dialect is the SQL that differs between databases.
@@ -21,6 +24,8 @@ type Dialect interface {
 	DayBucketStart(timeExpr string, zoneParam string) string
 	// LastValue is an aggregate for the value of the latest row that has one. orderExpr orders rows latest first.
 	LastValue(valueExpr string, orderExpr string) string
+	// IsMissingTable reports whether the error from the database says that a table does not exist.
+	IsMissingTable(err error) bool
 	// ToFloat converts a numeric expression to a double precision value, so that every driver returns it alike.
 	ToFloat(expr string) string
 }
@@ -52,4 +57,10 @@ func (Postgres) LastValue(valueExpr string, orderExpr string) string {
 
 func (Postgres) ToFloat(expr string) string {
 	return fmt.Sprintf("(%s)::float8", expr)
+}
+
+func (Postgres) IsMissingTable(err error) bool {
+	var postgresError *pq.Error
+
+	return errors.As(err, &postgresError) && postgresError.Code == "42P01"
 }

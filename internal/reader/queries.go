@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/avanha/pmaas-plugin-dblog/internal/common"
+	"github.com/avanha/pmaas-plugin-dblog/internal/runrecord"
 	"github.com/avanha/pmaas-plugin-dblog/internal/schema"
 	"github.com/avanha/pmaas-plugin-dblog/internal/writer"
 	"github.com/avanha/pmaas-spi/tracking"
@@ -152,6 +153,28 @@ func rowsQuery(dialect Dialect, entity *schema.Entity, fields []*schema.Field, f
 		b.timeColumn(), fromParam, b.timeColumn(), toParam, b.oldestFirst(), limitParam)
 
 	return query, b.args
+}
+
+// runEventsQuery selects the newest `limit` rows of the run table up to a time, oldest first. The rows are few: two for each
+// start of the server.
+func runEventsQuery(dialect Dialect, to time.Time, limit int) (string, []any) {
+	var args []any
+	param := func(value any) string {
+		args = append(args, value)
+
+		return dialect.Placeholder(len(args))
+	}
+
+	table := dialect.QuoteIdentifier(runrecord.TableName)
+	runId, event, at, id := dialect.QuoteIdentifier("runid"), dialect.QuoteIdentifier("event"),
+		dialect.QuoteIdentifier("eventtime"), dialect.QuoteIdentifier(idColumn)
+	toParam := param(to)
+	limitParam := param(limit)
+
+	query := fmt.Sprintf("SELECT %s, %s, %s FROM (SELECT %s, %s, %s, %s FROM %s WHERE %s <= %s ORDER BY %s DESC, %s DESC LIMIT %s) newest ORDER BY %s, %s",
+		runId, event, at, runId, event, at, id, table, at, toParam, at, id, limitParam, at, id)
+
+	return query, args
 }
 
 // aggregateAllowed reports whether a field's data type supports an aggregate.

@@ -92,3 +92,13 @@ func (s *Stub) Transitions(ctx context.Context, query tracking.TransitionsQuery)
 
 	return repo.Transitions(ctx, query)
 }
+
+func (s *Stub) Runs(ctx context.Context, from time.Time, to time.Time) tracking.ResultOrError[[]tracking.Run] {
+	repo := s.get()
+
+	if repo == nil {
+		return tracking.ResultOrError[[]tracking.Run]{Error: ErrStubClosed}
+	}
+
+	return repo.Runs(ctx, from, to)
+}

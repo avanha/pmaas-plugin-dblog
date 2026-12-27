@@ -20,6 +20,9 @@ type Options struct {
 	MaxRows int
 	// QueryTimeout bounds each database query.
 	QueryTimeout time.Duration
+	// Limiter limits the queries that restore entities' state. It is shared by the readers of all the entities, since
+	// it is the read pool they share that it protects. Nil means no limit.
+	Limiter *Limiter
 }
 
 const (
@@ -61,15 +64,27 @@ func New(db *sql.DB, dialect Dialect, entity *schema.Entity, options Options) (*
 }
 
 func (r *Reader) query(ctx context.Context, query string, args []any) (*sql.Rows, context.CancelFunc, error) {
+	// The wait for a place is part of the caller's time limit, but not of the query's own.
+	release, err := r.options.Limiter.acquire(ctx)
+
+	if err != nil {
+		return nil, nil, err
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, r.options.QueryTimeout)
 	rows, err := r.db.QueryContext(ctx, query, args...)
 
 	if err != nil {
 		cancel()
+		release()
+
 		return nil, nil, err
 	}
 
-	return rows, cancel, nil
+	return rows, func() {
+		cancel()
+		release()
+	}, nil
 }
 
 // scanAll reads every remaining row of rows as normalized values, `width` per row.
@@ -139,7 +154,7 @@ func (r *Reader) toSample(values []any) tracking.DataSample {
 }
 
 func (r *Reader) GetMostRecentSample() tracking.ResultOrError[tracking.DataSample] {
-	return r.SampleAsOf(context.Background(), r.now())
+	return r.SampleAsOf(tracking.WithRestore(context.Background()), r.now())
 }
 
 func (r *Reader) SampleAsOf(ctx context.Context, at time.Time) tracking.ResultOrError[tracking.DataSample] {
@@ -550,4 +565,39 @@ func (r *Reader) Transitions(ctx context.Context, query tracking.TransitionsQuer
 	})
 
 	return tracking.ResultOrError[tracking.Transitions]{Result: result, Error: err}
+}
+
+// Runs returns the runs of the server that overlap the range, from the record the writer keeps of starts and stops.
+func (r *Reader) Runs(ctx context.Context, from time.Time, to time.Time) tracking.ResultOrError[[]tracking.Run] {
+	to = r.endOf(to)
+	query, args := runEventsQuery(r.dialect, to, r.options.MaxRows)
+	rows, cancel, err := r.query(ctx, query, args)
+
+	if err != nil {
+		if r.dialect.IsMissingTable(err) {
+			err = tracking.ErrNoData
+		}
+
+		return tracking.ResultOrError[[]tracking.Run]{Error: err}
+	}
+
+	defer cancel()
+	defer rows.Close()
+
+	var events []runEvent
+
+	err = scanAll(rows, 3, func(values []any) error {
+		id, _ := values[0].(string)
+		kind, _ := values[1].(string)
+		at, _ := values[2].(time.Time)
+		events = append(events, runEvent{id: id, kind: kind, at: at})
+
+		return nil
+	})
+
+	if err != nil {
+		return tracking.ResultOrError[[]tracking.Run]{Error: err}
+	}
+
+	return tracking.ResultOrError[[]tracking.Run]{Result: overlapping(pairRuns(events), from, to)}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/avanha/pmaas-plugin-dblog/internal/schema"
 	"github.com/avanha/pmaas-spi/tracking"
+	"github.com/lib/pq"
 )
 
 type thermostat struct {
@@ -368,5 +369,95 @@ func TestNew_RequiresATimeField(t *testing.T) {
 
 	if _, err := New(nil, Postgres{}, entity, Options{}); err == nil {
 		t.Fatal("an entity without LastUpdateTime has no history to read")
+	}
+}
+
+func TestPairRuns_AttachesStopsToStartsAndDropsAStopWithNoStart(t *testing.T) {
+	at := func(minutes int) time.Time { return t0.Add(time.Duration(minutes) * time.Minute) }
+
+	runs := pairRuns([]runEvent{
+		{id: "orphan", kind: "stop", at: at(-5)},
+		{id: "a", kind: "start", at: at(0)},
+		{id: "a", kind: "stop", at: at(10)},
+		{id: "b", kind: "start", at: at(20)}, // never stopped cleanly
+		{id: "c", kind: "start", at: at(30)},
+	})
+
+	if len(runs) != 3 {
+		t.Fatalf("expected 3 runs, got %+v", runs)
+	}
+
+	if !runs[0].Stop.Equal(at(10)) || !runs[1].Stop.IsZero() || !runs[2].Stop.IsZero() {
+		t.Errorf("only run a stopped cleanly: %+v", runs)
+	}
+}
+
+func TestOverlapping_AnUnstoppedRunEndedAtTheStartOfTheNextOne(t *testing.T) {
+	at := func(minutes int) time.Time { return t0.Add(time.Duration(minutes) * time.Minute) }
+	runs := []tracking.Run{
+		{Start: at(0), Stop: at(10)},
+		{Start: at(20)}, // ended by the start of the next
+		{Start: at(40)}, // still going
+	}
+
+	got := overlapping(runs, at(25), at(50))
+
+	if len(got) != 2 || !got[0].Start.Equal(at(20)) || !got[1].Start.Equal(at(40)) {
+		t.Errorf("expected the runs from 20 and 40, got %+v", got)
+	}
+
+	if got := overlapping(runs, at(11), at(15)); len(got) != 0 {
+		t.Errorf("nothing was running between the first stop and the second start, got %+v", got)
+	}
+
+	if got := overlapping(runs, at(0), at(5)); len(got) != 1 {
+		t.Errorf("only the first run was going, got %+v", got)
+	}
+}
+
+func TestRuns_ReadsTheRowsPairsThemAndTreatsAMissingTableAsNoData(t *testing.T) {
+	r, mock := newTestReader(t, nil)
+	mock.ExpectQuery(`FROM "pmaas_run"`).
+		WillReturnRows(sqlmock.NewRows([]string{"runid", "event", "eventtime"}).
+			AddRow("a", "start", t0).
+			AddRow("a", "stop", t1).
+			AddRow("b", "start", t2))
+
+	result := r.Runs(context.Background(), t0, t2.Add(time.Hour))
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	if len(result.Result) != 2 || !result.Result[0].Stop.Equal(t1) || !result.Result[1].Stop.IsZero() {
+		t.Errorf("unexpected runs %+v", result.Result)
+	}
+
+	mock.ExpectQuery(`FROM "pmaas_run"`).WillReturnError(&pq.Error{Code: "42P01"})
+
+	if result := r.Runs(context.Background(), t0, t2); !errors.Is(result.Error, tracking.ErrNoData) {
+		t.Errorf("a table that does not exist yet means no data, got %v", result.Error)
+	}
+}
+
+func TestQuery_RestoreQueriesWaitForAPlaceAndGiveItBack(t *testing.T) {
+	r, mock := newTestReader(t, nil)
+	r.options.Limiter = NewLimiter(1, 1)
+
+	for range 3 {
+		mock.ExpectQuery(`SELECT`).WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d", "e"}))
+	}
+
+	ctx := tracking.WithRestore(context.Background())
+
+	for range 3 {
+		// Each call must give its place back, or the second would wait for ever.
+		timeout, cancel := context.WithTimeout(ctx, time.Second)
+		result := r.SampleAsOf(timeout, t2)
+		cancel()
+
+		if !errors.Is(result.Error, tracking.ErrNoData) {
+			t.Fatalf("expected ErrNoData, got %v", result.Error)
+		}
 	}
 }
