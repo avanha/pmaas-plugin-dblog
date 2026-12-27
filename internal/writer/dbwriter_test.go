@@ -9,6 +9,7 @@ import (
 	"net"
 	"reflect"
 	"regexp"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -79,6 +80,8 @@ var insertArgs3 = []driver.Value{30, "test3", "onChangeValue"}
 var missingTableError = &pq.Error{Code: "42P01", Message: "relation \"mockTable\" does not exist"}
 
 type dbWriterTestState struct {
+	// mutex guards the fields the writer goroutine reports into through the stats callbacks.
+	mutex          sync.Mutex
 	config         *config.PluginConfig
 	tableContext   *TableContext
 	db             *sql.DB
@@ -93,18 +96,33 @@ type dbWriterTestState struct {
 }
 
 func (state *dbWriterTestState) ReportSuccess(retryQueueSize int) {
+	state.mutex.Lock()
+	defer state.mutex.Unlock()
 	state.successCount++
 	state.retryQueueSize = retryQueueSize
 }
 
 func (state *dbWriterTestState) ReportFailure(cause error, retryQueueSize int) {
+	state.mutex.Lock()
+	defer state.mutex.Unlock()
 	state.failureCount++
 	state.retryQueueSize = retryQueueSize
 	state.lastError = cause
 }
 
 func (state *dbWriterTestState) UpdateRetryQueueSize(count int) {
+	state.mutex.Lock()
+	defer state.mutex.Unlock()
 	state.retryQueueSize = count
+}
+
+// retryQueueLength is the size of the writer's retry queue as last reported by the writer. The queue itself belongs to
+// the writer goroutine, so a test must not read it directly while the writer is running.
+func (state *dbWriterTestState) retryQueueLength() int {
+	state.mutex.Lock()
+	defer state.mutex.Unlock()
+
+	return state.retryQueueSize
 }
 
 func setup(t *testing.T) *dbWriterTestState {
@@ -320,8 +338,8 @@ func TestDbWriter_dataInsertRequest_failsWithRetryableError_EnqueuedForRetry(t *
 			t.Fatalf("expected request to be marked as queued for retry")
 		}
 
-		if len(state.dbWriter.retryQueue) != 1 {
-			t.Fatalf("expected 1 item in retry queue, got %d", len(state.dbWriter.retryQueue))
+		if state.retryQueueLength() != 1 {
+			t.Fatalf("expected 1 item in retry queue, got %d", state.retryQueueLength())
 		}
 	})
 }
@@ -356,8 +374,8 @@ func TestDbWriter_dataInsertRequest_failsWithRetryableError_SucceedsOnTimerRetry
 			t.Fatalf("expected request to be marked as queued for retry")
 		}
 
-		if len(state.dbWriter.retryQueue) != 0 {
-			t.Fatalf("expected 0 items in retry queue, got %d", len(state.dbWriter.retryQueue))
+		if state.retryQueueLength() != 0 {
+			t.Fatalf("expected 0 items in retry queue, got %d", state.retryQueueLength())
 		}
 	})
 }
@@ -394,8 +412,8 @@ func TestDbWriter_dataInsertRequest_failsWithMissingTableErrorThenNetworkError_R
 			t.Fatalf("expected request to be marked as queued for retry")
 		}
 
-		if len(state.dbWriter.retryQueue) != 1 {
-			t.Fatalf("expected 1 item in retry queue, got %d", len(state.dbWriter.retryQueue))
+		if state.retryQueueLength() != 1 {
+			t.Fatalf("expected 1 item in retry queue, got %d", state.retryQueueLength())
 		}
 
 		// Sleep for 65 seconds, which is enough time for a retry.  Since we're in the async bubble,
@@ -404,8 +422,8 @@ func TestDbWriter_dataInsertRequest_failsWithMissingTableErrorThenNetworkError_R
 
 		// Attempt 2 should have failed as well
 
-		if len(state.dbWriter.retryQueue) != 1 {
-			t.Fatalf("expected 1 item in retry queue, got %d", len(state.dbWriter.retryQueue))
+		if state.retryQueueLength() != 1 {
+			t.Fatalf("expected 1 item in retry queue, got %d", state.retryQueueLength())
 		}
 
 		// Sleep again for the next retry attempt
@@ -413,8 +431,8 @@ func TestDbWriter_dataInsertRequest_failsWithMissingTableErrorThenNetworkError_R
 
 		state.stopDbWriter()
 
-		if len(state.dbWriter.retryQueue) != 0 {
-			t.Fatalf("expected 0 items in retry queue, got %d", len(state.dbWriter.retryQueue))
+		if state.retryQueueLength() != 0 {
+			t.Fatalf("expected 0 items in retry queue, got %d", state.retryQueueLength())
 		}
 	})
 }
@@ -477,8 +495,8 @@ func TestDbWriter_createTableFailsWithRetriableError_dataInsertFailsWithMissingT
 		// Wait for the retry logic to complete
 		synctest.Wait()
 
-		if len(state.dbWriter.retryQueue) != 0 {
-			t.Fatalf("expected 0 items in retry queue, got %d", len(state.dbWriter.retryQueue))
+		if state.retryQueueLength() != 0 {
+			t.Fatalf("expected 0 items in retry queue, got %d", state.retryQueueLength())
 		}
 
 		state.stopDbWriter()
@@ -525,8 +543,8 @@ func TestDbWriter_dataInsertRequest_failsWithRetryableError_succeedsOnRetryAfter
 			t.Fatalf("expected request2 not to be marked as queued for retry")
 		}
 
-		if len(state.dbWriter.retryQueue) != 0 {
-			t.Fatalf("expected 0 items in retry queue, got %d", len(state.dbWriter.retryQueue))
+		if state.retryQueueLength() != 0 {
+			t.Fatalf("expected 0 items in retry queue, got %d", state.retryQueueLength())
 		}
 	})
 }
