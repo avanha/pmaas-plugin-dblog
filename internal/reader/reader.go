@@ -36,9 +36,15 @@ const (
 type Reader struct {
 	db      *sql.DB
 	dialect Dialect
-	entity  *schema.Entity
+	// entity is what queries are built from: the full entity, or on a copy of the reader, the entity restricted to
+	// the columns the table has (see attempt).
+	entity *schema.Entity
+	// full is the entity as declared, which a field is looked up in to tell one that is not in the table yet from one
+	// that does not exist.
+	full    *schema.Entity
 	options Options
 	now     func() time.Time
+	columns *columnCache
 }
 
 var _ tracking.TrackableHistoryRepo = (*Reader)(nil)
@@ -60,7 +66,8 @@ func New(db *sql.DB, dialect Dialect, entity *schema.Entity, options Options) (*
 		options.QueryTimeout = DefaultQueryTimeout
 	}
 
-	return &Reader{db: db, dialect: dialect, entity: entity, options: options, now: time.Now}, nil
+	return &Reader{db: db, dialect: dialect, entity: entity, full: entity, options: options, now: time.Now,
+		columns: &columnCache{}}, nil
 }
 
 func (r *Reader) query(ctx context.Context, query string, args []any) (*sql.Rows, context.CancelFunc, error) {
@@ -157,7 +164,7 @@ func (r *Reader) GetMostRecentSample() tracking.ResultOrError[tracking.DataSampl
 	return r.SampleAsOf(tracking.WithRestore(context.Background()), r.now())
 }
 
-func (r *Reader) SampleAsOf(ctx context.Context, at time.Time) tracking.ResultOrError[tracking.DataSample] {
+func (r *Reader) sampleAsOf(ctx context.Context, at time.Time) tracking.ResultOrError[tracking.DataSample] {
 	query, args := asOfQuery(r.dialect, r.entity, at, r.lookbackStart(at))
 	rows, cancel, err := r.query(ctx, query, args)
 
@@ -223,7 +230,7 @@ func (r *Reader) latestBefore(ctx context.Context, fields []*schema.Field, befor
 	return result, err
 }
 
-func (r *Reader) Samples(ctx context.Context, from time.Time, to time.Time, limit int) tracking.ResultOrError[[]tracking.DataSample] {
+func (r *Reader) samples(ctx context.Context, from time.Time, to time.Time, limit int) tracking.ResultOrError[[]tracking.DataSample] {
 	limit = r.limitOf(limit)
 	fields := allFields(r.entity)
 
@@ -295,7 +302,7 @@ func (r *Reader) resolveFields(query tracking.RangeQuery) ([]*schema.Field, erro
 		field, ok := r.entity.Lookup(requested.Field)
 
 		if !ok {
-			return nil, fmt.Errorf("unknown field %q", requested.Field)
+			return nil, r.unknownField(requested.Field)
 		}
 
 		fields[i] = field
@@ -310,7 +317,7 @@ func (r *Reader) resolveFields(query tracking.RangeQuery) ([]*schema.Field, erro
 	return fields, nil
 }
 
-func (r *Reader) Range(ctx context.Context, query tracking.RangeQuery) tracking.ResultOrError[tracking.Series] {
+func (r *Reader) rangeOf(ctx context.Context, query tracking.RangeQuery) tracking.ResultOrError[tracking.Series] {
 	fields, err := r.resolveFields(query)
 
 	if err != nil {
@@ -523,11 +530,11 @@ func (r *Reader) bucketedRange(ctx context.Context, fields []*schema.Field, quer
 	return series, nil
 }
 
-func (r *Reader) Transitions(ctx context.Context, query tracking.TransitionsQuery) tracking.ResultOrError[tracking.Transitions] {
+func (r *Reader) transitions(ctx context.Context, query tracking.TransitionsQuery) tracking.ResultOrError[tracking.Transitions] {
 	field, ok := r.entity.Lookup(query.Field)
 
 	if !ok {
-		return tracking.ResultOrError[tracking.Transitions]{Error: fmt.Errorf("unknown field %q", query.Field)}
+		return tracking.ResultOrError[tracking.Transitions]{Error: r.unknownField(query.Field)}
 	}
 
 	limit := r.limitOf(query.Limit)

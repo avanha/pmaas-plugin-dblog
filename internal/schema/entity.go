@@ -176,3 +176,33 @@ func (e *Entity) Columns() []writer.Column {
 
 	return columns
 }
+
+// Restricted returns a copy of the entity with only the fields whose column is in `columns`, in the same order. It is
+// the entity as a table that lacks some of the columns can serve it: the table the writer has not yet added the
+// columns of a newer version to. The time field is -1 if the time column is not there.
+func (e *Entity) Restricted(columns map[string]bool) *Entity {
+	restricted := &Entity{
+		Table:     e.Table,
+		Type:      e.Type,
+		TimeField: -1,
+		Restore:   e.Restore,
+		byName:    make(map[string]int),
+	}
+
+	for i := range e.Fields {
+		if !columns[e.Fields[i].Column] {
+			continue
+		}
+
+		restricted.Fields = append(restricted.Fields, e.Fields[i])
+		position := len(restricted.Fields) - 1
+		restricted.byName[strings.ToLower(e.Fields[i].GoName)] = position
+		restricted.byName[strings.ToLower(e.Fields[i].Name)] = position
+
+		if e.Fields[i].GoName == TimeFieldName {
+			restricted.TimeField = position
+		}
+	}
+
+	return restricted
+}

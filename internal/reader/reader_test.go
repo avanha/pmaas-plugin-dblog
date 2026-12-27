@@ -461,3 +461,214 @@ func TestQuery_RestoreQueriesWaitForAPlaceAndGiveItBack(t *testing.T) {
 		}
 	}
 }
+
+// newRecordingReader is a reader whose queries are recorded, matched by containing the expected text.
+func newRecordingReader(t *testing.T) (*Reader, sqlmock.Sqlmock, *[]string) {
+	t.Helper()
+	var queries []string
+	matcher := sqlmock.QueryMatcherFunc(func(expected, actual string) error {
+		queries = append(queries, actual)
+
+		if !strings.Contains(actual, expected) {
+			return errors.New("query " + actual + " does not contain " + expected)
+		}
+
+		return nil
+	})
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(matcher))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entity, err := schema.Build(tracking.Config{Name: "Thermo", Schema: tracking.Schema{DataStructType: reflect.TypeFor[thermostat]()}})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := New(db, Postgres{}, entity, Options{})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r.now = func() time.Time { return t2 }
+
+	return r, mock, &queries
+}
+
+var missingColumn = &pq.Error{Code: "42703", Message: "column r.setpoint does not exist"}
+
+// expectColumns expects the question of what columns the table has, answered with all but the given ones.
+func expectColumns(mock sqlmock.Sqlmock, without ...string) {
+	rows := sqlmock.NewRows([]string{"column_name"})
+
+	for _, name := range []string{"status", "temperature", "setpoint", "addresses", "lastupdatetime"} {
+		if !slicesContains(without, name) {
+			rows.AddRow(name)
+		}
+	}
+
+	mock.ExpectQuery("information_schema.columns").WillReturnRows(rows)
+}
+
+func slicesContains(list []string, value string) bool {
+	for _, item := range list {
+		if item == value {
+			return true
+		}
+	}
+
+	return false
+}
+
+func TestSampleAsOf_AColumnTheTableDoesNotHaveYetIsLeftOutAndTheRestIsRead(t *testing.T) {
+	r, mock, queries := newRecordingReader(t)
+	mock.ExpectQuery("setpoint").WillReturnError(missingColumn)
+	expectColumns(mock, "setpoint")
+	mock.ExpectQuery("FROM").WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d"}).
+		AddRow("HEATING", 19.5, nil, t2))
+
+	result := r.SampleAsOf(context.Background(), t2)
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	data := result.Result.Data.(thermostat)
+
+	if data.Status != "HEATING" || data.Temperature != 19.5 || data.Setpoint != 0 || !data.LastUpdateTime.Equal(t2) {
+		t.Errorf("the columns that exist must be read and the one that does not left at zero: %+v", data)
+	}
+
+	if !result.Result.LastUpdateTime.Equal(t2) {
+		t.Errorf("unexpected sample time %v", result.Result.LastUpdateTime)
+	}
+
+	last := (*queries)[len(*queries)-1]
+
+	if strings.Contains(last, "setpoint") || !strings.Contains(last, "temperature") {
+		t.Errorf("the second query must ask only for the columns the table has: %s", last)
+	}
+}
+
+func TestSampleAsOf_ReaderRemembersMissingColumnsForAWhileThenTriesTheFullEntityAgain(t *testing.T) {
+	r, mock, queries := newRecordingReader(t)
+	mock.ExpectQuery("setpoint").WillReturnError(missingColumn)
+	expectColumns(mock, "setpoint")
+	mock.ExpectQuery("FROM").WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d"}).AddRow("A", 1.0, nil, t2))
+	// The second read goes straight to the restricted entity: no failing query, no question about the columns.
+	mock.ExpectQuery("FROM").WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d"}).AddRow("B", 2.0, nil, t2))
+	// After the recheck interval the full entity is asked for again, and now the table has the column.
+	mock.ExpectQuery("setpoint").WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d", "e"}).
+		AddRow("C", 3.0, 22.0, nil, t2))
+
+	r.SampleAsOf(context.Background(), t2)
+	second := r.SampleAsOf(context.Background(), t2)
+
+	if second.Error != nil || second.Result.Data.(thermostat).Status != "B" {
+		t.Fatalf("unexpected second result %+v", second)
+	}
+
+	if strings.Contains((*queries)[len(*queries)-1], "setpoint") {
+		t.Error("the remembered columns must be used without asking for the missing one again")
+	}
+
+	r.now = func() time.Time { return t2.Add(columnRecheckInterval + time.Second) }
+	third := r.SampleAsOf(context.Background(), t2)
+
+	if third.Error != nil || third.Result.Data.(thermostat).Setpoint != 22 {
+		t.Fatalf("after the interval the full entity must be read again: %+v", third)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestSamples_ColumnsTheTableLacksAreLeftOutOfTheCarryForwardToo(t *testing.T) {
+	r, mock, _ := newRecordingReader(t)
+	mock.ExpectQuery("setpoint").WillReturnError(missingColumn)
+	expectColumns(mock, "setpoint")
+	// Baseline of the onchange columns that exist (addresses), then the rows.
+	mock.ExpectQuery("addresses").WillReturnRows(sqlmock.NewRows([]string{"addresses"}).AddRow("10.0.0.1"))
+	mock.ExpectQuery("ORDER BY").WillReturnRows(sqlmock.NewRows([]string{"t", "a", "b", "c", "d"}).
+		AddRow(t1, "OFF", 18.0, nil, t1))
+
+	result := r.Samples(context.Background(), t0, t2, 100)
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	if len(result.Result) != 1 || result.Result[0].Data.(thermostat).Status != "OFF" {
+		t.Errorf("unexpected samples %+v", result.Result)
+	}
+}
+
+func TestTheReader_ATableWithNoneOfTheColumnsOrNoTimeColumnHasNoData(t *testing.T) {
+	for name, without := range map[string][]string{
+		"no columns":  {"status", "temperature", "setpoint", "addresses", "lastupdatetime"},
+		"no time col": {"lastupdatetime"},
+	} {
+		r, mock, _ := newRecordingReader(t)
+		mock.ExpectQuery("FROM").WillReturnError(missingColumn)
+		expectColumns(mock, without...)
+
+		if result := r.SampleAsOf(context.Background(), t2); !errors.Is(result.Error, tracking.ErrNoData) {
+			t.Errorf("%s: expected ErrNoData, got %v", name, result.Error)
+		}
+	}
+}
+
+func TestTheReader_AFieldThatIsNotInTheTableYetIsNoDataButOneThatDoesNotExistIsAnError(t *testing.T) {
+	r, mock, _ := newRecordingReader(t)
+	mock.ExpectQuery("setpoint").WillReturnError(missingColumn)
+	expectColumns(mock, "setpoint")
+
+	result := r.Transitions(context.Background(), tracking.TransitionsQuery{From: t0, To: t2, Field: "Setpoint"})
+
+	if !errors.Is(result.Error, tracking.ErrNoData) {
+		t.Errorf("a declared field the table lacks is no data, got %v", result.Error)
+	}
+
+	// The columns are remembered now, so this one needs no query to be answered.
+	result = r.Transitions(context.Background(), tracking.TransitionsQuery{From: t0, To: t2, Field: "Nonsense"})
+
+	if result.Error == nil || errors.Is(result.Error, tracking.ErrNoData) {
+		t.Errorf("a field that is not declared is a mistake, got %v", result.Error)
+	}
+
+	rangeResult := r.Range(context.Background(), tracking.RangeQuery{From: t0, To: t2,
+		Fields: []tracking.SeriesField{{Field: "Setpoint"}}})
+
+	if !errors.Is(rangeResult.Error, tracking.ErrNoData) {
+		t.Errorf("a range of a field the table lacks is no data, got %v", rangeResult.Error)
+	}
+}
+
+func TestTheReader_OtherErrorsDoNotTriggerAColumnLookup(t *testing.T) {
+	r, mock, _ := newRecordingReader(t)
+	mock.ExpectQuery("FROM").WillReturnError(errors.New("connection refused"))
+
+	if result := r.SampleAsOf(context.Background(), t2); result.Error == nil {
+		t.Fatal("expected the error")
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestTheReader_AFailedColumnLookupReturnsTheOriginalError(t *testing.T) {
+	r, mock, _ := newRecordingReader(t)
+	mock.ExpectQuery("FROM").WillReturnError(missingColumn)
+	mock.ExpectQuery("information_schema.columns").WillReturnError(errors.New("connection reset"))
+
+	result := r.SampleAsOf(context.Background(), t2)
+
+	if !errors.Is(result.Error, missingColumn) {
+		t.Errorf("expected the missing column error, got %v", result.Error)
+	}
+}

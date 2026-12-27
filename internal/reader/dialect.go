@@ -26,6 +26,10 @@ type Dialect interface {
 	LastValue(valueExpr string, orderExpr string) string
 	// IsMissingTable reports whether the error from the database says that a table does not exist.
 	IsMissingTable(err error) bool
+	// IsMissingColumn reports whether the error from the database says that a column does not exist.
+	IsMissingColumn(err error) bool
+	// ColumnsQuery is a query for the names of the columns of a table, which has the table name as its one parameter.
+	ColumnsQuery() string
 	// ToFloat converts a numeric expression to a double precision value, so that every driver returns it alike.
 	ToFloat(expr string) string
 }
@@ -63,4 +67,14 @@ func (Postgres) IsMissingTable(err error) bool {
 	var postgresError *pq.Error
 
 	return errors.As(err, &postgresError) && postgresError.Code == "42P01"
+}
+
+func (Postgres) IsMissingColumn(err error) bool {
+	var postgresError *pq.Error
+
+	return errors.As(err, &postgresError) && postgresError.Code == "42703"
+}
+
+func (Postgres) ColumnsQuery() string {
+	return "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1"
 }
