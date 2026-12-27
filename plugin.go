@@ -79,6 +79,9 @@ func (p *plugin) ShortName() string {
 func (p *plugin) Init(container spi.IPMAASContainer) {
 	p.container = container
 	p.log = logging.For(container)
+	// Entities that restore their state from history hold their live tracking back for a repo, once they know there is a
+	// provider. This is how they know.
+	container.DeclareHistoryProvider()
 	p.httpHandler.Init(container, &entityStoreAdapter{parent: p})
 }
 
@@ -435,10 +438,15 @@ func (p *plugin) processEntity(entityId string, stubFactoryFn func() (any, error
 		p.log.Error("unsupported tracking mode", "mode", trackingConfig.TrackingMode)
 	}
 
-	historyAwareEntity, isHistoryAwareTrackable := entityStub.(tracking.HistoryAwareTrackable)
+	if historyAwareEntity, isHistoryAwareTrackable := entityStub.(tracking.HistoryAwareTrackable); isHistoryAwareTrackable {
+		// An entity that expects a repo is waiting for one, so it is told when there will be none, and can stop waiting.
+		var historyRepo tracking.TrackableHistoryRepo
 
-	if isHistoryAwareTrackable && wrapped.HasHistory() {
-		if err = historyAwareEntity.SetHistoryRepo(wrapped.GetStub()); err != nil {
+		if wrapped.HasHistory() {
+			historyRepo = wrapped.GetStub()
+		}
+
+		if err = historyAwareEntity.SetHistoryRepo(historyRepo); err != nil {
 			p.log.Error("unable to set provider history repo to entity", "entity", entityId, "error", err)
 		}
 	}
