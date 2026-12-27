@@ -366,9 +366,13 @@ func (r *Reader) rawRange(ctx context.Context, fields []*schema.Field, query tra
 	defer rows.Close()
 
 	var previousTime time.Time
+	// The rows fetched, counting those skipped for repeating a time: the query asks for one more than the limit, so more
+	// rows than the limit is what says the range has more than was returned.
+	fetched := 0
 
 	err = scanAll(rows, len(fields)+1, func(row []any) error {
 		rowTime, _ := row[0].(time.Time)
+		fetched++
 
 		for i, field := range fields {
 			if !isOnChange(field) {
@@ -387,7 +391,6 @@ func (r *Reader) rawRange(ctx context.Context, fields []*schema.Field, query tra
 		}
 
 		if len(series.Times) >= limit {
-			series.Truncated = true
 			return nil
 		}
 
@@ -400,6 +403,8 @@ func (r *Reader) rawRange(ctx context.Context, fields []*schema.Field, query tra
 
 		return nil
 	})
+
+	series.Truncated = fetched > limit
 
 	return series, err
 }

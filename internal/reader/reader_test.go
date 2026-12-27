@@ -703,3 +703,52 @@ func TestSampleAsOf_TimesAreInTheZoneOfTheServerNotOfTheDatabaseSession(t *testi
 		t.Errorf("the sample time must be in the server's zone too, got %v", result.Result.LastUpdateTime)
 	}
 }
+
+// rawRows answers a raw range query with the given row times.
+func rawRangeOf(t *testing.T, limit int, times ...time.Time) tracking.Series {
+	t.Helper()
+
+	r, mock := newTestReader(t, nil)
+	rows := sqlmock.NewRows([]string{"t", "temperature"})
+
+	for _, rowTime := range times {
+		rows.AddRow(rowTime, 18.0)
+	}
+
+	mock.ExpectQuery(`LIMIT`).WillReturnRows(rows)
+
+	result := r.Range(context.Background(), tracking.RangeQuery{
+		From: t0, To: t2, Limit: limit, Fields: []tracking.SeriesField{{Field: "Temperature"}},
+	})
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	return result.Result
+}
+
+func TestRange_RawIsTruncatedOnlyWhenThereAreMoreRowsThanTheLimit(t *testing.T) {
+	// The query asks for limit+1 rows: exactly the limit means nothing was cut off.
+	if series := rawRangeOf(t, 3, t0, t0.Add(1*time.Minute), t0.Add(2*time.Minute)); series.Truncated || len(series.Times) != 3 {
+		t.Errorf("exactly the limit: %d rows, truncated %v", len(series.Times), series.Truncated)
+	}
+
+	if series := rawRangeOf(t, 3, t0, t0.Add(1*time.Minute), t0.Add(2*time.Minute), t0.Add(3*time.Minute)); !series.Truncated || len(series.Times) != 3 {
+		t.Errorf("one over: %d rows, truncated %v", len(series.Times), series.Truncated)
+	}
+}
+
+// A row that repeats the time of the one before it is skipped, but it was still fetched: a range whose extra row is such a repeat
+// was cut off all the same, and must say so, or a caller shows the first rows as if they were the whole range.
+func TestRange_RawIsTruncatedWhenRowsThatRepeatATimeUseUpTheExtraRow(t *testing.T) {
+	series := rawRangeOf(t, 3, t0, t0.Add(1*time.Minute), t0.Add(1*time.Minute), t0.Add(2*time.Minute))
+
+	if len(series.Times) != 3 {
+		t.Fatalf("the repeat is skipped, got %d rows", len(series.Times))
+	}
+
+	if !series.Truncated {
+		t.Error("four rows were fetched for a limit of three, which is a truncation")
+	}
+}
