@@ -1,0 +1,372 @@
+package reader
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/avanha/pmaas-plugin-dblog/internal/schema"
+	"github.com/avanha/pmaas-spi/tracking"
+)
+
+type thermostat struct {
+	Status         string    `track:"always,maxLength=10"`
+	Temperature    float32   `track:"always"`
+	Setpoint       float32   `track:"onchange"`
+	Addresses      []string  `track:"onchange,dataType=varchar"`
+	LastUpdateTime time.Time `track:"always"`
+}
+
+var (
+	t0 = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	t1 = t0.Add(5 * time.Minute)
+	t2 = t0.Add(10 * time.Minute)
+)
+
+func newTestReader(t *testing.T, restore tracking.RestoreFunc) (*Reader, sqlmock.Sqlmock) {
+	t.Helper()
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entity, err := schema.Build(tracking.Config{
+		Name:   "Thermo",
+		Schema: tracking.Schema{DataStructType: reflect.TypeFor[thermostat](), RestoreFn: restore},
+	})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := New(db, Postgres{}, entity, Options{})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r.now = func() time.Time { return t2 }
+
+	return r, mock
+}
+
+func TestAsOfQuery_FillsOnChangeColumnsFromTheNewestRowThatHasOne(t *testing.T) {
+	r, _ := newTestReader(t, nil)
+	query, args := asOfQuery(Postgres{}, r.entity, t2, t2.Add(-time.Hour))
+
+	expected := `SELECT r."status", r."temperature", ` +
+		`COALESCE(r."setpoint", (SELECT "setpoint" FROM "thermo" WHERE "setpoint" IS NOT NULL AND "lastupdatetime" <= $1 AND "lastupdatetime" >= $2 ORDER BY "lastupdatetime" DESC, "id" DESC LIMIT 1)), ` +
+		`COALESCE(r."addresses", (SELECT "addresses" FROM "thermo" WHERE "addresses" IS NOT NULL AND "lastupdatetime" <= $1 AND "lastupdatetime" >= $2 ORDER BY "lastupdatetime" DESC, "id" DESC LIMIT 1)), ` +
+		`r."lastupdatetime" FROM (SELECT * FROM "thermo" WHERE "lastupdatetime" <= $1 ORDER BY "lastupdatetime" DESC, "id" DESC LIMIT 1) r`
+
+	if query != expected {
+		t.Fatalf("unexpected query:\n%s\nwanted:\n%s", query, expected)
+	}
+
+	if len(args) != 2 {
+		t.Fatalf("expected 2 args, got %v", args)
+	}
+}
+
+func TestBucketQuery_GroupsByTheBucketAndAggregatesEachField(t *testing.T) {
+	r, _ := newTestReader(t, nil)
+	temperature, _ := r.entity.Lookup("Temperature")
+	setpoint, _ := r.entity.Lookup("Setpoint")
+
+	query, args := bucketQuery(Postgres{}, r.entity, []*schema.Field{temperature, setpoint},
+		[]tracking.Aggregate{tracking.AggregateAvg, tracking.AggregateLast},
+		tracking.Bucket{Width: time.Hour}, t0, t2)
+
+	for _, part := range []string{
+		`to_timestamp(floor(extract(epoch from "lastupdatetime") / $3::float8) * $3::float8)`,
+		`(avg("temperature"))::float8`,
+		`(array_agg("setpoint" ORDER BY "lastupdatetime" DESC, "id" DESC) FILTER (WHERE "setpoint" IS NOT NULL))[1]`,
+		`GROUP BY 1 ORDER BY 1`,
+	} {
+		if !strings.Contains(query, part) {
+			t.Errorf("query is missing %s:\n%s", part, query)
+		}
+	}
+
+	if len(args) != 3 || args[2] != float64(3600) {
+		t.Fatalf("expected the width in seconds as the third arg, got %v", args)
+	}
+}
+
+func TestSampleAsOf_ReturnsTheEntitysOwnStruct(t *testing.T) {
+	r, mock := newTestReader(t, nil)
+	mock.ExpectQuery(`FROM \(SELECT \* FROM "thermo"`).
+		WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d", "e"}).
+			AddRow("HEATING", 19.5, 21.0, nil, t2))
+
+	result := r.SampleAsOf(context.Background(), t2)
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	data, ok := result.Result.Data.(thermostat)
+
+	if !ok {
+		t.Fatalf("expected a thermostat, got %T", result.Result.Data)
+	}
+
+	if data.Status != "HEATING" || data.Temperature != 19.5 || data.Setpoint != 21 || !data.LastUpdateTime.Equal(t2) {
+		t.Errorf("unexpected data %+v", data)
+	}
+
+	if !result.Result.LastUpdateTime.Equal(t2) {
+		t.Errorf("unexpected sample time %v", result.Result.LastUpdateTime)
+	}
+}
+
+func TestSampleAsOf_RunsTheRestoreHookWithTheRawRow(t *testing.T) {
+	r, mock := newTestReader(t, func(sample *any, row map[string]any) error {
+		data := (*sample).(thermostat)
+		data.Addresses = []string{row["Addresses"].(string)}
+		*sample = data
+
+		return nil
+	})
+	mock.ExpectQuery(`FROM \(SELECT \* FROM "thermo"`).
+		WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d", "e"}).
+			AddRow("OFF", 18.0, 20.0, []byte("10.0.0.1"), t2))
+
+	result := r.SampleAsOf(context.Background(), t2)
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	if got := result.Result.Data.(thermostat).Addresses; !reflect.DeepEqual(got, []string{"10.0.0.1"}) {
+		t.Errorf("hook result not used: %v", got)
+	}
+}
+
+func TestSampleAsOf_NoRowIsErrNoData(t *testing.T) {
+	r, mock := newTestReader(t, nil)
+	mock.ExpectQuery(`SELECT`).WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d", "e"}))
+
+	if result := r.SampleAsOf(context.Background(), t2); !errors.Is(result.Error, tracking.ErrNoData) {
+		t.Fatalf("expected ErrNoData, got %v", result.Error)
+	}
+}
+
+func TestGetMostRecentSample_IsTheSampleAsOfNow(t *testing.T) {
+	r, mock := newTestReader(t, nil)
+	mock.ExpectQuery(`SELECT`).WithArgs(t2, t2.Add(-DefaultLookback)).
+		WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d", "e"}).AddRow("OFF", 1.0, nil, nil, t2))
+
+	if result := r.GetMostRecentSample(); result.Error != nil {
+		t.Fatal(result.Error)
+	}
+}
+
+func TestSamples_CarriesOnChangeValuesForwardFromTheBaselineAndDropsRepeatedTimes(t *testing.T) {
+	r, mock := newTestReader(t, nil)
+	mock.ExpectQuery(`^SELECT \(SELECT "setpoint"`).
+		WillReturnRows(sqlmock.NewRows([]string{"s", "a"}).AddRow(20.0, "x"))
+	// Columns: time, then all fields. Row 2 has no setpoint (unchanged), row 3 repeats row 2's time.
+	mock.ExpectQuery(`ORDER BY "lastupdatetime", "id" LIMIT`).
+		WillReturnRows(sqlmock.NewRows([]string{"t", "a", "b", "c", "d", "e"}).
+			AddRow(t0, "OFF", 18.0, nil, nil, t0).
+			AddRow(t1, "HEATING", 18.5, 22.0, nil, t1).
+			AddRow(t1, "HEATING", 18.5, nil, nil, t1).
+			AddRow(t2, "HEATING", 19.0, nil, nil, t2))
+
+	result := r.Samples(context.Background(), t0, t2, 0)
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	setpoints := []float32{}
+
+	for _, sample := range result.Result {
+		setpoints = append(setpoints, sample.Data.(thermostat).Setpoint)
+	}
+
+	if !reflect.DeepEqual(setpoints, []float32{20, 22, 22}) {
+		t.Fatalf("expected carried setpoints [20 22 22], got %v", setpoints)
+	}
+}
+
+func TestSamples_MoreRowsThanTheLimitIsAnError(t *testing.T) {
+	r, mock := newTestReader(t, nil)
+	mock.ExpectQuery(`^SELECT \(SELECT`).WillReturnRows(sqlmock.NewRows([]string{"s", "a"}).AddRow(nil, nil))
+	mock.ExpectQuery(`LIMIT`).
+		WillReturnRows(sqlmock.NewRows([]string{"t", "a", "b", "c", "d", "e"}).
+			AddRow(t0, "OFF", 18.0, nil, nil, t0).
+			AddRow(t1, "OFF", 18.0, nil, nil, t1))
+
+	result := r.Samples(context.Background(), t0, t2, 1)
+
+	if !errors.Is(result.Error, tracking.ErrTooManyRows) {
+		t.Fatalf("expected ErrTooManyRows, got %v", result.Error)
+	}
+}
+
+func TestRange_RawReturnsColumnsAlignedOnTheRowTimes(t *testing.T) {
+	r, mock := newTestReader(t, nil)
+	mock.ExpectQuery(`^SELECT \(SELECT "setpoint"`).WillReturnRows(sqlmock.NewRows([]string{"s"}).AddRow(20.0))
+	mock.ExpectQuery(`LIMIT`).
+		WillReturnRows(sqlmock.NewRows([]string{"t", "temperature", "setpoint"}).
+			AddRow(t0, 18.0, nil).
+			AddRow(t1, 18.5, 22.0))
+
+	result := r.Range(context.Background(), tracking.RangeQuery{
+		From: t0, To: t2,
+		Fields: []tracking.SeriesField{{Field: "Temperature"}, {Field: "Setpoint"}},
+	})
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	series := result.Result
+
+	if len(series.Times) != 2 || !series.Times[1].Equal(t1) {
+		t.Fatalf("unexpected times %v", series.Times)
+	}
+
+	if !reflect.DeepEqual(series.Columns[1].Values, []any{20.0, 22.0}) {
+		t.Errorf("setpoint should be carried then changed, got %v", series.Columns[1].Values)
+	}
+
+	if series.Truncated {
+		t.Error("unexpected truncation")
+	}
+}
+
+func TestRange_BucketedFillsEmptyBucketsWithNullAndCarriesOnChangeValues(t *testing.T) {
+	r, mock := newTestReader(t, nil)
+	from := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	to := from.Add(3*time.Hour + 30*time.Minute)
+
+	mock.ExpectQuery(`^SELECT \(SELECT "setpoint"`).WillReturnRows(sqlmock.NewRows([]string{"s"}).AddRow(20.0))
+	// Buckets: 12:00 has rows (setpoint unchanged), 13:00 has none, 14:00 has rows with a change, 15:00 has none.
+	mock.ExpectQuery(`GROUP BY 1 ORDER BY 1`).
+		WillReturnRows(sqlmock.NewRows([]string{"b", "n", "avg", "setpoint"}).
+			AddRow(from, 12, 18.0, nil).
+			AddRow(from.Add(2*time.Hour), 12, 19.0, 22.0))
+
+	result := r.Range(context.Background(), tracking.RangeQuery{
+		From: from, To: to,
+		Fields: []tracking.SeriesField{
+			{Field: "Temperature", Aggregate: tracking.AggregateAvg},
+			{Field: "Setpoint", Aggregate: tracking.AggregateLast},
+		},
+		Bucket: tracking.Bucket{Width: time.Hour},
+	})
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	series := result.Result
+
+	if len(series.Times) != 4 {
+		t.Fatalf("expected 4 buckets, got %v", series.Times)
+	}
+
+	if !reflect.DeepEqual(series.Columns[0].Values, []any{18.0, nil, 19.0, nil}) {
+		t.Errorf("empty buckets must be null, got %v", series.Columns[0].Values)
+	}
+
+	if !reflect.DeepEqual(series.Columns[1].Values, []any{20.0, nil, 22.0, nil}) {
+		t.Errorf("setpoint carry-forward wrong, got %v", series.Columns[1].Values)
+	}
+}
+
+func TestRange_RejectsAnUnknownFieldAndAnAggregateThatDoesNotFit(t *testing.T) {
+	r, _ := newTestReader(t, nil)
+	bucket := tracking.Bucket{Width: time.Hour}
+
+	cases := []tracking.RangeQuery{
+		{From: t0, Fields: []tracking.SeriesField{{Field: "Nope"}}},
+		{From: t0, Fields: nil},
+		{From: t0, Bucket: bucket, Fields: []tracking.SeriesField{{Field: "Status", Aggregate: tracking.AggregateAvg}}},
+		{From: t0, Bucket: bucket, Fields: []tracking.SeriesField{{Field: "Setpoint", Aggregate: tracking.AggregateAvg}}},
+	}
+
+	for i, query := range cases {
+		if result := r.Range(context.Background(), query); result.Error == nil {
+			t.Errorf("case %d: expected an error", i)
+		}
+	}
+}
+
+func TestBucketStarts_CalendarDaysFollowTheZoneAcrossAClockChange(t *testing.T) {
+	// US clocks went back on 2026-11-01, so that Eastern day is 25 hours long.
+	from := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+
+	starts, truncated, err := bucketStarts(tracking.Bucket{CalendarDay: true, TimeZone: "America/New_York"}, from, to, 100)
+
+	if err != nil || truncated {
+		t.Fatalf("unexpected result: %v %v", truncated, err)
+	}
+
+	if len(starts) != 3 {
+		t.Fatalf("expected 3 days, got %v", starts)
+	}
+
+	if got := starts[2].Sub(starts[1]); got != 25*time.Hour {
+		t.Errorf("expected the clock-change day to be 25h, got %v", got)
+	}
+
+	if _, _, err := bucketStarts(tracking.Bucket{CalendarDay: true, TimeZone: "Local"}, from, to, 100); err == nil {
+		t.Error("the zone name Local must be rejected")
+	}
+}
+
+func TestBucketStarts_FixedBucketsAlignToTheEpochAndRespectTheLimit(t *testing.T) {
+	from := time.Date(2026, 12, 1, 12, 7, 0, 0, time.UTC)
+	to := from.Add(time.Hour)
+
+	starts, truncated, _ := bucketStarts(tracking.Bucket{Width: 15 * time.Minute}, from, to, 100)
+
+	if !starts[0].Equal(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)) || len(starts) != 5 || truncated {
+		t.Errorf("unexpected buckets %v truncated=%v", starts, truncated)
+	}
+
+	starts, truncated, _ = bucketStarts(tracking.Bucket{Width: 15 * time.Minute}, from, to, 2)
+
+	if len(starts) != 2 || !truncated {
+		t.Errorf("expected the limit to truncate, got %d %v", len(starts), truncated)
+	}
+}
+
+func TestTransitions_ReturnsTheStartValueAndTheChanges(t *testing.T) {
+	r, mock := newTestReader(t, nil)
+	mock.ExpectQuery(`^SELECT \(SELECT "status"`).WillReturnRows(sqlmock.NewRows([]string{"s"}).AddRow("OFF"))
+	mock.ExpectQuery(`LAG\("status"\)`).
+		WillReturnRows(sqlmock.NewRows([]string{"t", "v"}).AddRow(t1, "HEATING").AddRow(t2, "OFF"))
+
+	result := r.Transitions(context.Background(), tracking.TransitionsQuery{From: t0, To: t2, Field: "Status"})
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	if result.Result.Start != "OFF" || len(result.Result.Items) != 2 || result.Result.Items[0].Value != "HEATING" {
+		t.Errorf("unexpected transitions %+v", result.Result)
+	}
+}
+
+func TestNew_RequiresATimeField(t *testing.T) {
+	type noTime struct {
+		Value int32 `track:"always"`
+	}
+
+	entity, _ := schema.Build(tracking.Config{Name: "x", Schema: tracking.Schema{DataStructType: reflect.TypeFor[noTime]()}})
+
+	if _, err := New(nil, Postgres{}, entity, Options{}); err == nil {
+		t.Fatal("an entity without LastUpdateTime has no history to read")
+	}
+}

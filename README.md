@@ -2,12 +2,23 @@
 
 A plugin that logs entities that implement the Trackable interface to a database.
 
+## Checkpoint rows
+A column tracked `onchange` is stored as NULL when it has not changed since the previous row. So that the value of such a
+column can always be found within a bounded search, the writer stores a full row at least every
+`PluginConfig.CheckpointInterval` (default one hour; a negative value turns it off).
+
+## History reads
+Entities that implement `HistoryAwareTrackable` are given a read-only history repo (`internal/reader`) that uses its own
+pool of four connections, never the writer's. It answers as-of, range (optionally bucketed) and transition queries.
+
 ## Useful queries
 
 ### Index
-The plugin creates tables with only the id primary key column, which has an index.
+The plugin creates tables with the id primary key column, which has an index, and creates an index on the
+`lastupdatetime` column, which history queries depend on, when a table has one. It does this for existing tables too.
+New columns are added to an existing table as nullable.
 
-To create additional indexes, for example, on the lastupdatetime column:
+To create additional indexes by hand:
 
 ```sql
 CREATE INDEX
@@ -19,8 +30,7 @@ CREATE INDEX
 
 1. The current implementation works with PostgreSQL.  I'm thinking there could be a plugin (and SPI) that allows
    plugins to contribute a dialect implementation that outputs the SQL required for different operations.
-1. Implement diff of table definition vs actual tables and issue SQL calls
-      to add missing columns.
+1. Done: Add missing columns to existing tables (as nullable).
 1. Add an ability to mark a source field as indexed and have the table create logic create the index.
 1. Done: Make it resilient to connection failures.
    1. Detect connection breaks and reconnect.

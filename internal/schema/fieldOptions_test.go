@@ -1,20 +1,21 @@
-package poller
+package schema
 
 import (
 	"testing"
 
+	"github.com/avanha/pmaas-plugin-dblog/internal/common"
 	"github.com/avanha/pmaas-plugin-dblog/internal/writer"
 )
 
 func TestFieldOptions_parseFieldTag_succeeds(t *testing.T) {
-	result, err := parseFieldTag("always,name=customized_name,maxLength=255,nullable,dataType=varchar")
+	result, err := ParseFieldTag("always,name=customized_name,maxLength=255,nullable,dataType=varchar")
 
 	if err != nil {
 		t.Fatalf("parse failed: %s", err)
 	}
 
-	expectedFieldOptions := fieldOptions{
-		Mode:      FieldModeAlways,
+	expectedFieldOptions := FieldOptions{
+		Mode:      common.FieldModeAlways,
 		Name:      "customized_name",
 		MaxLength: 255,
 		Nullable:  true,
@@ -27,14 +28,14 @@ func TestFieldOptions_parseFieldTag_succeeds(t *testing.T) {
 }
 
 func TestFieldOptions_parseFieldTag_modeOnChange_setModeAndNullable(t *testing.T) {
-	result, err := parseFieldTag("onchange")
+	result, err := ParseFieldTag("onchange")
 
 	if err != nil {
 		t.Fatalf("parse failed: %s", err)
 	}
 
-	expectedFieldOptions := fieldOptions{
-		Mode:     FieldModeOnChange,
+	expectedFieldOptions := FieldOptions{
+		Mode:     common.FieldModeOnChange,
 		Nullable: true,
 	}
 
@@ -44,7 +45,7 @@ func TestFieldOptions_parseFieldTag_modeOnChange_setModeAndNullable(t *testing.T
 }
 
 func TestFieldOptions_parseFieldTag_multipleModes_failsWithError(t *testing.T) {
-	_, err := parseFieldTag("always,onchange")
+	_, err := ParseFieldTag("always,onchange")
 
 	if err == nil {
 		t.Fatalf("parse expected to fail, but was successful")
@@ -58,7 +59,7 @@ func TestFieldOptions_parseFieldTag_multipleModes_failsWithError(t *testing.T) {
 }
 
 func TestFieldOptions_parseFieldTag_multipleEquals_failsWithError(t *testing.T) {
-	_, err := parseFieldTag("key=value1=value2")
+	_, err := ParseFieldTag("key=value1=value2")
 
 	if err == nil {
 		t.Fatalf("parse expected to fail, but was successful")
@@ -72,7 +73,7 @@ func TestFieldOptions_parseFieldTag_multipleEquals_failsWithError(t *testing.T) 
 }
 
 func TestFieldOptions_parseFieldTag_invalidTag_failsWithError(t *testing.T) {
-	_, err := parseFieldTag("invalidTag")
+	_, err := ParseFieldTag("invalidTag")
 
 	if err == nil {
 		t.Fatalf("parse expected to fail, but was successful")
@@ -86,7 +87,7 @@ func TestFieldOptions_parseFieldTag_invalidTag_failsWithError(t *testing.T) {
 }
 
 func TestFieldOptions_parseFieldTag_invalidMaxLength_failsWithError(t *testing.T) {
-	_, err := parseFieldTag("maxLength=invalid")
+	_, err := ParseFieldTag("maxLength=invalid")
 
 	if err == nil {
 		t.Fatalf("parse expected to fail, but was successful")
@@ -100,7 +101,7 @@ func TestFieldOptions_parseFieldTag_invalidMaxLength_failsWithError(t *testing.T
 }
 
 func TestFieldOptions_parseFieldTag_invalidName_failsWithError(t *testing.T) {
-	_, err := parseFieldTag("name=Invalid Name")
+	_, err := ParseFieldTag("name=Invalid Name")
 
 	if err == nil {
 		t.Fatalf("parse expected to fail, but was successful")
@@ -114,7 +115,7 @@ func TestFieldOptions_parseFieldTag_invalidName_failsWithError(t *testing.T) {
 }
 
 func TestFieldOptions_parseFieldTag_invalidNullable_failsWithError(t *testing.T) {
-	_, err := parseFieldTag("nullable=true")
+	_, err := ParseFieldTag("nullable=true")
 
 	if err == nil {
 		t.Fatalf("parse expected to fail, but was successful")

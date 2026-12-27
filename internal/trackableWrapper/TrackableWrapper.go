@@ -2,16 +2,13 @@ package trackableWrapper
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/avanha/pmaas-plugin-dblog/data"
-	"github.com/avanha/pmaas-plugin-dblog/entities"
 	"github.com/avanha/pmaas-plugin-dblog/internal/poller"
 	spi "github.com/avanha/pmaas-spi"
-	spicommon "github.com/avanha/pmaas-spi/common"
 	"github.com/avanha/pmaas-spi/tracking"
 )
 
@@ -36,6 +33,7 @@ type TrackableWrapper struct {
 	lastFailureTime         time.Time
 	lastFailureErrorMessage string
 	writeRequestHandlerFn   poller.WriteRequestHandlerFunc
+	historyRepo             tracking.TrackableHistoryRepo
 	stub                    *Stub
 }
 
@@ -47,6 +45,7 @@ func NewTrackableWrapper(
 	trackingConfig tracking.Config,
 	entityId string,
 	name string,
+	historyRepo tracking.TrackableHistoryRepo,
 ) *TrackableWrapper {
 	return &TrackableWrapper{
 		log:                   log,
@@ -56,6 +55,7 @@ func NewTrackableWrapper(
 		writeRequestHandlerFn: writeRequestHandlerFn,
 		id:                    entityId,
 		name:                  name,
+		historyRepo:           historyRepo,
 	}
 }
 
@@ -112,17 +112,21 @@ func (w *TrackableWrapper) CancelPollTask() {
 	}
 }
 
-// GetStub returns a proxy struct that implements the entities.TrackableEntityWrapper interface.  The function ensures
-// that only one stub is created for the entity.  This function is not thread-safe, but that is because
-// it's only called from the plugin goroutine, whether directly or via the PMAAS server.
-func (t *TrackableWrapper) GetStub() entities.TrackableEntityWrapper {
+// HasHistory reports whether the entity can be given a history repo.
+func (t *TrackableWrapper) HasHistory() bool {
+	return t.historyRepo != nil
+}
+
+// GetStub returns the history repo for the entity, which can be cut off when the plugin stops or the entity goes
+// away. Only one stub is created. It is only called from the plugin goroutine, and returns nil when the entity has
+// no history to read.
+func (t *TrackableWrapper) GetStub() tracking.TrackableHistoryRepo {
+	if t.historyRepo == nil {
+		return nil
+	}
+
 	if t.stub == nil {
-		t.stub = NewStub(t.log,
-			t.name,
-			&spicommon.ThreadSafeEntityWrapper[entities.TrackableEntityWrapper]{
-				Container: t.container,
-				Entity:    t,
-			})
+		t.stub = NewStub(t.log, t.name, t.historyRepo)
 	}
 
 	return t.stub
@@ -156,19 +160,6 @@ func (w *TrackableWrapper) ToLoggedTrackableEntity() data.LoggedTrackableEntity 
 		FailureCount:            w.failureCount,
 		LastFailureTime:         w.lastFailureTime,
 		LastFailureErrorMessage: w.lastFailureErrorMessage,
-	}
-}
-
-func (w *TrackableWrapper) GetHistory() tracking.ResultOrError[<-chan tracking.DataSample] {
-	return tracking.ResultOrError[<-chan tracking.DataSample]{
-		Error: errors.New("not implemented"),
-	}
-}
-
-func (w *TrackableWrapper) GetMostRecentSample() tracking.ResultOrError[tracking.DataSample] {
-	return tracking.ResultOrError[tracking.DataSample]{
-		Error:  errors.New("not implemented"),
-		Result: tracking.DataSample{},
 	}
 }
 

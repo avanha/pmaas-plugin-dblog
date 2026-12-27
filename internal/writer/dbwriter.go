@@ -21,6 +21,10 @@ import (
 )
 
 const allowNotNull = true
+const disallowNotNull = false
+
+// TimeColumnName is the column that holds the time of a row, and is indexed.
+const TimeColumnName = "LastUpdateTime"
 
 type DbWriter struct {
 	log                     *slog.Logger
@@ -331,26 +335,61 @@ func (w *DbWriter) processTableCreateIfNotExists(operation *TableOperation, dbSt
 			return &tableContext, err
 		}
 
-		if len(missingColumns) == 0 {
-			return &tableContext, nil
-		}
+		if len(missingColumns) > 0 {
+			err = w.addTableColumns(&tableContext, tableName, missingColumns, dbStatus)
 
-		err = w.addTableColumns(&tableContext, tableName, missingColumns, dbStatus)
+			if err != nil {
+				return &tableContext, fmt.Errorf("unable to add columns to table %s: %v", tableName, err)
+			}
+		}
+	} else {
+		err = w.createTable(tableName, operation.Columns, dbStatus)
 
 		if err != nil {
-			return &tableContext, fmt.Errorf("unable to add columns to table %s: %v", tableName, err)
+			return &tableContext, err
 		}
-
-		return &tableContext, nil
 	}
 
-	err = w.createTable(tableName, operation.Columns, dbStatus)
+	return &tableContext, w.ensureTimeIndex(tableName, operation.Columns, dbStatus)
+}
+
+// ensureTimeIndex creates the index that history queries depend on, on the table's time column, if the table has one.
+// It is done for existing tables too, since the index used to be created by hand. A failure that is not about the
+// connection is only logged: the data is still stored, and queries still work, just slowly.
+func (w *DbWriter) ensureTimeIndex(tableName string, columns []Column, dbStatus *dbConnectionStatus) error {
+	timeColumn := ""
+
+	for _, column := range columns {
+		if strings.EqualFold(column.Name, TimeColumnName) {
+			timeColumn = column.Name
+			break
+		}
+	}
+
+	if timeColumn == "" {
+		return nil
+	}
+
+	ddl := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s_%s_idx ON %s (%s);",
+		tableName, strings.ToLower(timeColumn), tableName, timeColumn)
+
+	_, err := w.db.ExecContext(w.ctx, ddl)
 
 	if err == nil {
-		return &tableContext, nil
+		return nil
 	}
 
-	return &tableContext, err
+	err = w.handleDbError(fmt.Sprintf("unable to create index %s", ddl), dbStatus, err)
+
+	var retryableError *RetryableError
+
+	if errors.As(err, &retryableError) {
+		return err
+	}
+
+	w.log.Warn("unable to create the time index, history queries on this table may be slow", "table", tableName, "error", err)
+
+	return nil
 }
 
 func (w *DbWriter) calcColumnDeclarations(columns []Column) ([]columnWithDeclaration, error) {
@@ -555,7 +594,9 @@ func (w *DbWriter) addTableColumns(tableContext *TableContext, tableName string,
 	columns := ""
 
 	for i, column := range missingColumns {
-		columnType, err := columnTypeString(&column.column, allowNotNull)
+		// The table already has rows, which cannot have a value for the new column, so it must allow NULL even if
+		// the tracked field is not nullable.
+		columnType, err := columnTypeString(&column.column, disallowNotNull)
 
 		if err != nil {
 			return fmt.Errorf("unable to obtain column declaration for column %s: %w", column.column.Name, err)
@@ -700,7 +741,8 @@ func (w *DbWriter) processInsertDataOperation(operation *InsertDataOperation,
 		return fmt.Errorf("unable to obtain insert arguments: %v", err)
 	}
 
-	adjustedArgs := w.filterOnChangeArgs(args, operation.Context)
+	attemptTime := time.Now()
+	adjustedArgs, fullRow := w.filterOnChangeArgs(args, operation.Context, attemptTime)
 
 	_, err = stmt.ExecContext(w.ctx, adjustedArgs...)
 
@@ -725,6 +767,10 @@ func (w *DbWriter) processInsertDataOperation(operation *InsertDataOperation,
 
 	if operation.Context.hasOnChangeColumns {
 		operation.Context.previousArgs = args
+
+		if fullRow {
+			operation.Context.lastFullRowTime = attemptTime
+		}
 	}
 
 	return nil
@@ -741,19 +787,29 @@ func (w *DbWriter) getInsertArgsViaReflection(data any, tableContext *TableConte
 	return args, nil
 }
 
-func (w *DbWriter) filterOnChangeArgs(args []any, context *TableContext) []any {
+// filterOnChangeArgs replaces the values of onchange columns that have not changed since the previous row with NULL.
+// It returns the arguments to store, and whether the row is a full one, with every onchange column filled in. A row
+// is full when there is nothing to compare with, or when the last full row is a checkpoint interval old, so that the
+// value of an onchange column is never more than an interval back from any row.
+func (w *DbWriter) filterOnChangeArgs(args []any, context *TableContext, now time.Time) ([]any, bool) {
 	if !context.hasOnChangeColumns {
-		return args
+		return args, false
 	}
 
 	if context.previousArgs == nil {
-		return args
+		return args, true
 	}
 
 	argsLength := len(args)
 
 	if argsLength != len(context.previousArgs) || argsLength != len(context.columns) {
-		return args
+		return args, true
+	}
+
+	checkpointInterval := w.config.EffectiveCheckpointInterval()
+
+	if checkpointInterval > 0 && now.Sub(context.lastFullRowTime) >= checkpointInterval {
+		return args, true
 	}
 
 	newArgs := make([]any, argsLength)
@@ -767,7 +823,7 @@ func (w *DbWriter) filterOnChangeArgs(args []any, context *TableContext) []any {
 		}
 	}
 
-	return newArgs
+	return newArgs, false
 }
 
 func (w *DbWriter) argsAreEqual(_ *Column, arg any, previousArg any) bool {

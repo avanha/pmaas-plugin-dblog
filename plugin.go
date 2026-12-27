@@ -15,6 +15,8 @@ import (
 	"github.com/avanha/pmaas-plugin-dblog/data"
 	"github.com/avanha/pmaas-plugin-dblog/internal/common"
 	"github.com/avanha/pmaas-plugin-dblog/internal/http"
+	"github.com/avanha/pmaas-plugin-dblog/internal/reader"
+	"github.com/avanha/pmaas-plugin-dblog/internal/schema"
 	"github.com/avanha/pmaas-plugin-dblog/internal/trackableWrapper"
 	"github.com/avanha/pmaas-plugin-dblog/internal/writer"
 	"github.com/avanha/pmaas-spi"
@@ -42,6 +44,7 @@ type plugin struct {
 	cancelFn             context.CancelFunc
 	writersWg            sync.WaitGroup
 	writeRequestQueue    *queue.RequestQueue[writer.Request]
+	readDb               *sql.DB
 	stopEvents           chan func()
 	httpHandler          *http.Handler
 	statusStarted        bool
@@ -83,6 +86,7 @@ func (p *plugin) Start() {
 	p.pollers = sync.WaitGroup{}
 	p.ctx, p.cancelFn = context.WithCancel(context.Background())
 	p.startWriters()
+	p.openReadPool()
 	p.registerEventHandlers()
 	p.scanCurrentEntities()
 	p.statusStarted = true
@@ -100,6 +104,9 @@ func (p *plugin) Stop() chan func() {
 		wrappedEntity.CancelPollTask()
 		wrappedEntity.CloseStubIfPresent()
 	}
+
+	// Cancelling the context ended any history query in flight, and the stubs are closed, so no new one can start.
+	p.closeReadPool()
 
 	// We don't want to block on the pluginRunner goroutine, so start a new goroutine to wait
 	// on the WaitGroup and issue a callback once that's done.
@@ -233,6 +240,62 @@ func (p *plugin) startWriters() {
 	p.writersWg.Go(p.writeRequestQueue.Run)
 }
 
+// readPoolMaxConnections bounds the history queries running at once. They are kept apart from the writer's connection
+// so that a slow query can never hold up writing.
+const readPoolMaxConnections = 4
+
+// openReadPool opens the connection pool that history queries use. Opening is lazy, so a database that is down does
+// not stop the plugin from starting; queries just fail until it is back.
+func (p *plugin) openReadPool() {
+	db, err := sql.Open(p.config.DriverName, p.config.DataSourceName)
+
+	if err != nil {
+		p.log.Error("unable to open the history read pool, entities will not be given history", "error", err)
+		return
+	}
+
+	db.SetMaxOpenConns(readPoolMaxConnections)
+	db.SetMaxIdleConns(readPoolMaxConnections)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+	p.readDb = db
+}
+
+func (p *plugin) closeReadPool() {
+	if p.readDb == nil {
+		return
+	}
+
+	if err := p.readDb.Close(); err != nil {
+		p.log.Error("error closing the history read pool", "error", err)
+	}
+
+	p.readDb = nil
+}
+
+// newHistoryRepo creates the history reader for an entity, or nil if there is none to be had.
+func (p *plugin) newHistoryRepo(entityId string, trackingConfig tracking.Config) tracking.TrackableHistoryRepo {
+	if p.readDb == nil {
+		return nil
+	}
+
+	entitySchema, err := schema.Build(trackingConfig)
+
+	if err != nil {
+		p.log.Error("unable to describe the stored shape of the entity, it will not be given history",
+			"entity", entityId, "error", err)
+		return nil
+	}
+
+	historyReader, err := reader.New(p.readDb, reader.Postgres{}, entitySchema, reader.Options{})
+
+	if err != nil {
+		p.log.Warn("entity will not be given history", "entity", entityId, "error", err)
+		return nil
+	}
+
+	return historyReader
+}
+
 func (p *plugin) scanCurrentEntities() {
 	entities, err := p.container.GetEntities(
 		func(info *entity.RegisteredEntityInfo) bool {
@@ -353,7 +416,7 @@ func (p *plugin) processEntity(entityId string, stubFactoryFn func() (any, error
 	}
 
 	wrapped := trackableWrapper.NewTrackableWrapper(logging.For(p.container, "poller"), p.container, p.pollerWriteRequestHandlerFn, trackableEntity,
-		trackingConfig, entityId, trackingConfig.Name)
+		trackingConfig, entityId, trackingConfig.Name, p.newHistoryRepo(entityId, trackingConfig))
 	p.entities[entityId] = wrapped
 
 	switch trackingConfig.TrackingMode {
@@ -374,7 +437,7 @@ func (p *plugin) processEntity(entityId string, stubFactoryFn func() (any, error
 
 	historyAwareEntity, isHistoryAwareTrackable := entityStub.(tracking.HistoryAwareTrackable)
 
-	if isHistoryAwareTrackable {
+	if isHistoryAwareTrackable && wrapped.HasHistory() {
 		if err = historyAwareEntity.SetHistoryRepo(wrapped.GetStub()); err != nil {
 			p.log.Error("unable to set provider history repo to entity", "entity", entityId, "error", err)
 		}

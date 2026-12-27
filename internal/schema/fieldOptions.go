@@ -1,4 +1,4 @@
-package poller
+package schema
 
 import (
 	"fmt"
@@ -10,7 +10,7 @@ import (
 	"github.com/avanha/pmaas-plugin-dblog/internal/writer"
 )
 
-type fieldOptions struct {
+type FieldOptions struct {
 	Mode      int
 	Name      string
 	MaxLength int
@@ -18,7 +18,7 @@ type fieldOptions struct {
 	DataType  int
 }
 
-type tagPartHandlerFunc func(string, string, *fieldOptions) error
+type tagPartHandlerFunc func(string, string, *FieldOptions) error
 
 var nameValidator = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
 
@@ -32,7 +32,7 @@ var dataTypeMap = map[string]int{
 }
 
 var tagHandlers = map[string]tagPartHandlerFunc{
-	"always": func(tagName string, tagValue string, fo *fieldOptions) error {
+	"always": func(tagName string, tagValue string, fo *FieldOptions) error {
 		if fo.Mode != 0 {
 			return fmt.Errorf("duplicate mode tags")
 		}
@@ -45,7 +45,7 @@ var tagHandlers = map[string]tagPartHandlerFunc{
 
 		return nil
 	},
-	"onchange": func(tagName string, tagValue string, fo *fieldOptions) error {
+	"onchange": func(tagName string, tagValue string, fo *FieldOptions) error {
 		if fo.Mode != 0 {
 			return fmt.Errorf("duplicate mode tags")
 		}
@@ -59,7 +59,7 @@ var tagHandlers = map[string]tagPartHandlerFunc{
 
 		return nil
 	},
-	"dataType": func(tagName string, tagValue string, fo *fieldOptions) error {
+	"dataType": func(tagName string, tagValue string, fo *FieldOptions) error {
 		if fo.DataType != 0 {
 			return fmt.Errorf("duplicate dataType tags")
 		}
@@ -78,7 +78,7 @@ var tagHandlers = map[string]tagPartHandlerFunc{
 
 		return nil
 	},
-	"maxLength": func(tagName string, tagValue string, fo *fieldOptions) error {
+	"maxLength": func(tagName string, tagValue string, fo *FieldOptions) error {
 		if fo.MaxLength != 0 {
 			return fmt.Errorf("duplicate maxLength tags")
 		}
@@ -97,7 +97,7 @@ var tagHandlers = map[string]tagPartHandlerFunc{
 
 		return nil
 	},
-	"nullable": func(tagName string, tagValue string, fo *fieldOptions) error {
+	"nullable": func(tagName string, tagValue string, fo *FieldOptions) error {
 		if tagValue != "" {
 			return fmt.Errorf("nullable tag does not support a value")
 		}
@@ -106,7 +106,7 @@ var tagHandlers = map[string]tagPartHandlerFunc{
 
 		return nil
 	},
-	"name": func(tagName string, tagValue string, fo *fieldOptions) error {
+	"name": func(tagName string, tagValue string, fo *FieldOptions) error {
 		if tagValue == "" {
 			return fmt.Errorf("blank name tag value")
 		}
@@ -122,8 +122,8 @@ var tagHandlers = map[string]tagPartHandlerFunc{
 	},
 }
 
-func parseFieldTag(tag string) (fieldOptions, error) {
-	result := fieldOptions{}
+func ParseFieldTag(tag string) (FieldOptions, error) {
+	result := FieldOptions{}
 	parts := strings.Split(tag, ",")
 
 	for _, part := range parts {

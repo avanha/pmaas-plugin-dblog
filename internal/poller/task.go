@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"reflect"
 	"time"
 
 	"github.com/avanha/pmaas-plugin-dblog/internal/common"
+	"github.com/avanha/pmaas-plugin-dblog/internal/schema"
 	"github.com/avanha/pmaas-plugin-dblog/internal/writer"
 	"github.com/avanha/pmaas-spi/tracking"
 )
@@ -128,86 +128,13 @@ func (t *Task) ensureStorage() error {
 }
 
 func (t *Task) calculateColumns() ([]writer.Column, error) {
-	columns := make([]writer.Column, 0, 10)
-	dataStructType := t.trackingConfig.Schema.DataStructType
+	entity, err := schema.Build(t.trackingConfig)
 
-	for i := 0; i < dataStructType.NumField(); i++ {
-		field := dataStructType.Field(i)
-		fieldTag := field.Tag
-		tagValue, ok := fieldTag.Lookup("track")
-
-		if !ok {
-			// We only care about tagged fields
-			continue
-		}
-
-		fieldOptions, err := parseFieldTag(tagValue)
-
-		if err != nil {
-			return nil, fmt.Errorf("unable to parse %s field tag: %w", field.Name, err)
-		}
-
-		columnName := t.getColumnName(field.Name, &fieldOptions)
-		fieldType, err := t.getColumnType(field.Type, &fieldOptions)
-
-		if err != nil {
-			return nil, fmt.Errorf("unable to obtain data type for field %s", field.Name)
-		}
-
-		columns = append(columns, writer.Column{
-			Name:      columnName,
-			DataType:  fieldType,
-			Nullable:  fieldOptions.Nullable,
-			Mode:      fieldOptions.Mode,
-			MaxLength: fieldOptions.MaxLength,
-		})
+	if err != nil {
+		return nil, err
 	}
 
-	return columns, nil
-}
-
-func (t *Task) getColumnName(fieldName string, fieldOptions *fieldOptions) string {
-	if fieldOptions.Name != "" {
-		return fieldOptions.Name
-	}
-
-	return fieldName
-}
-
-var StringType = reflect.TypeOf((*string)(nil)).Elem()
-var Int32Type = reflect.TypeOf((*int32)(nil)).Elem()
-var Int64Type = reflect.TypeOf((*int64)(nil)).Elem()
-var Uint32Type = reflect.TypeOf((*uint32)(nil)).Elem()
-var Uint64Type = reflect.TypeOf((*uint64)(nil)).Elem()
-var Float32Type = reflect.TypeOf((*float32)(nil)).Elem()
-var Float64Type = reflect.TypeOf((*float64)(nil)).Elem()
-var TimeType = reflect.TypeOf((*time.Time)(nil)).Elem()
-
-func (t *Task) getColumnType(fieldType reflect.Type, fieldOptions *fieldOptions) (int, error) {
-	if fieldOptions.DataType != 0 {
-		return fieldOptions.DataType, nil
-	}
-
-	switch fieldType {
-	case StringType:
-		return writer.DataTypeVarChar, nil
-	case Int32Type:
-		return writer.DataTypeInt, nil
-	case Uint32Type:
-		return writer.DataTypeInt, nil
-	case Int64Type:
-		return writer.DataTypeBigInt, nil
-	case Uint64Type:
-		return writer.DataTypeBigInt, nil
-	case Float32Type:
-		return writer.DataTypeDecimal, nil
-	case Float64Type:
-		return writer.DataTypeBigDecimal, nil
-	case TimeType:
-		return writer.DataTypeTimestamp, nil
-	}
-
-	return 0, fmt.Errorf("unsupported data type: %v", fieldType)
+	return entity.Columns(), nil
 }
 
 func (t *Task) poll() {
