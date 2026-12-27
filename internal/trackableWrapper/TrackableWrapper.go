@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/avanha/pmaas-plugin-dblog/config"
 	"github.com/avanha/pmaas-plugin-dblog/data"
 	"github.com/avanha/pmaas-plugin-dblog/internal/poller"
 	spi "github.com/avanha/pmaas-spi"
@@ -35,6 +36,33 @@ type TrackableWrapper struct {
 	writeRequestHandlerFn   poller.WriteRequestHandlerFunc
 	historyRepo             tracking.TrackableHistoryRepo
 	stub                    *Stub
+	// signals receives a value when the entity says its data has changed (push tracking), and pushTimings is how long
+	// to debounce and to wait at most.
+	signals     chan struct{}
+	pushTimings config.PushTimings
+}
+
+// changeSignal is the handle given to a push-tracked entity. It never blocks: if a signal is already waiting, the new one
+// is part of it.
+type changeSignal struct {
+	signals chan<- struct{}
+}
+
+func (s changeSignal) Signal() {
+	select {
+	case s.signals <- struct{}{}:
+	default:
+	}
+}
+
+// ChangeSignal is what the entity calls to say its data has changed, when it is tracked by push.
+func (w *TrackableWrapper) ChangeSignal() tracking.ChangeSignal {
+	return changeSignal{signals: w.signals}
+}
+
+// SetPushTimings sets the timings used for the entity when it does not set its own.
+func (w *TrackableWrapper) SetPushTimings(timings config.PushTimings) {
+	w.pushTimings = timings
 }
 
 func NewTrackableWrapper(
@@ -56,6 +84,8 @@ func NewTrackableWrapper(
 		id:                    entityId,
 		name:                  name,
 		historyRepo:           historyRepo,
+		signals:               make(chan struct{}, 1),
+		pushTimings:           config.PluginConfig{}.EffectivePushTimings(),
 	}
 }
 
@@ -97,7 +127,19 @@ func (w *TrackableWrapper) initPoll() *poller.Task {
 	taskCtx, pollTaskCancelFn := context.WithCancel(context.Background())
 	w.pollTaskCancelFn = pollTaskCancelFn
 
-	return poller.NewTask(w.log, taskCtx, w.trackable, w.trackingConfig, w.writeRequestHandlerFn, statsTrackerAdapter)
+	task := poller.NewTask(w.log, taskCtx, w.trackable, w.trackingConfig, w.writeRequestHandlerFn, statsTrackerAdapter)
+
+	if w.trackingConfig.TrackingMode == tracking.ModePush {
+		timings := w.pushTimings.Override(
+			w.trackingConfig.PushDebounce, w.trackingConfig.PushMaxWait)
+		task.WithPush(poller.PushOptions{
+			Signals:  w.signals,
+			Debounce: timings.Debounce,
+			MaxWait:  timings.MaxWait,
+		})
+	}
+
+	return task
 }
 
 func (w *TrackableWrapper) CancelPollTask() {

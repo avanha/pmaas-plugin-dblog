@@ -493,8 +493,7 @@ func (p *plugin) processEntity(entityId string, stubFactoryFn func() (any, error
 
 		break
 	case tracking.ModePush:
-		// TODO: Register a broadcast receiver for the entity
-		break
+		p.startPushTracking(wrapped, entityStub, entityId)
 	default:
 		p.log.Error("unsupported tracking mode", "mode", trackingConfig.TrackingMode)
 	}
@@ -513,6 +512,31 @@ func (p *plugin) processEntity(entityId string, stubFactoryFn func() (any, error
 	}
 
 	return nil
+}
+
+// startPushTracking starts the task that writes the rows of an entity that is tracked by push, and gives the entity the
+// handle it signals its changes with. The entity must be a tracking.PushTrackable, or nothing would ever signal for it,
+// and it would be written only once, soon after tracking starts.
+func (p *plugin) startPushTracking(wrapped *trackableWrapper.TrackableWrapper, entityStub any, entityId string) {
+	if p.writeRequestQueue == nil {
+		p.log.Warn("unable to start push tracking for entity, because the write request queue is not available", "entity", entityId)
+		return
+	}
+
+	wrapped.SetPushTimings(p.config.EffectivePushTimings())
+	p.pollers.Go(wrapped.Poll)
+
+	pushTrackable, ok := entityStub.(tracking.PushTrackable)
+
+	if !ok {
+		p.log.Warn("entity is tracked by push but cannot be given a change signal, so it is written only once, when tracking starts",
+			"entity", entityId)
+		return
+	}
+
+	if err := pushTrackable.SetChangeSignal(wrapped.ChangeSignal()); err != nil {
+		p.log.Error("unable to give the entity its change signal", "entity", entityId, "error", err)
+	}
 }
 
 func (p *plugin) onEntityDeregisteredPredicate(eventInfo *events.EventInfo) bool {

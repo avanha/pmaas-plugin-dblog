@@ -7,6 +7,19 @@ A column tracked `onchange` is stored as NULL when it has not changed since the 
 column can always be found within a bounded search, the writer stores a full row at least every
 `PluginConfig.CheckpointInterval` (default one hour; a negative value turns it off).
 
+## Tracking modes
+An entity is tracked by **polling** (`tracking.ModePoll`: a row every `PollIntervalSeconds`, after a 30 second start delay)
+or by **push** (`tracking.ModePush`: a row when the entity says it has changed).
+
+A push-tracked entity implements `tracking.PushTrackable`: dblog hands it a `tracking.ChangeSignal` with
+`SetChangeSignal`, and the entity calls `Signal()` after it has applied a change. The signal never blocks and carries no
+data; signals that are waiting are coalesced. dblog then waits `PushDebounce` (default 2 seconds, restarted by each
+further signal, but never longer than `PushMaxWait`, default 10 seconds in all), reads the entity's `Data()` once, and
+writes one row, so changes that arrive close together make one row. Both can be set for all entities in `PluginConfig`
+and for one entity in its `tracking.Config`. A first row is written once tracking starts (after the same 30 second start delay as polling), if the entity has data by then. There
+is no heartbeat: an entity that says nothing is not written, so a gap in the rows of a push-tracked entity means
+"nothing changed", and the run record (`pmaas_run`) says when the server was not running.
+
 ## History reads
 Entities that implement `HistoryAwareTrackable` are given a read-only history repo (`internal/reader`) that uses its own
 pool of four connections, never the writer's. It answers as-of, range (optionally bucketed) and transition queries.
