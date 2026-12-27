@@ -672,3 +672,34 @@ func TestTheReader_AFailedColumnLookupReturnsTheOriginalError(t *testing.T) {
 		t.Errorf("expected the missing column error, got %v", result.Error)
 	}
 }
+
+func TestSampleAsOf_TimesAreInTheZoneOfTheServerNotOfTheDatabaseSession(t *testing.T) {
+	saved := time.Local
+	time.Local = time.FixedZone("MST", -7*60*60)
+	defer func() { time.Local = saved }()
+
+	r, mock := newTestReader(t, nil)
+	stored := time.Date(2026, 12, 27, 18, 18, 52, 0, time.UTC)
+	mock.ExpectQuery(`SELECT`).WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d", "e"}).
+		AddRow("OFF", 18.0, 20.0, nil, stored))
+
+	result := r.SampleAsOf(context.Background(), t2)
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	got := result.Result.Data.(thermostat).LastUpdateTime
+
+	if !got.Equal(stored) {
+		t.Fatalf("the instant must not change: %v", got)
+	}
+
+	if got.Location() != time.Local || got.Format("3:04:05 PM") != "11:18:52 AM" {
+		t.Errorf("expected the time in the server's zone, got %v", got)
+	}
+
+	if result.Result.LastUpdateTime.Location() != time.Local {
+		t.Errorf("the sample time must be in the server's zone too, got %v", result.Result.LastUpdateTime)
+	}
+}

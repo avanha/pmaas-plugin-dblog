@@ -18,6 +18,10 @@ func normalize(value any) any {
 		return float64(v)
 	case []byte:
 		return string(v)
+	case time.Time:
+		// The driver returns a time in the zone of the database session, usually UTC, and a time that is shown is shown
+		// as it would be if it had been set live, in the zone of the server.
+		return v.In(time.Local)
 	}
 
 	return value
