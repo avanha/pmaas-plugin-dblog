@@ -5,6 +5,6 @@ go 1.27.1
 require (
 	github.com/DATA-DOG/go-sqlmock v1.5.2
 	github.com/avanha/pmaas-common v0.0.5
-	github.com/avanha/pmaas-spi v0.0.25
+	github.com/avanha/pmaas-spi v0.0.27
 	github.com/lib/pq v1.10.9
 )
