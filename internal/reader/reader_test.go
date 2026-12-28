@@ -81,7 +81,7 @@ func TestBucketQuery_GroupsByTheBucketAndAggregatesEachField(t *testing.T) {
 
 	query, args := bucketQuery(Postgres{}, r.entity, []*schema.Field{temperature, setpoint},
 		[]tracking.Aggregate{tracking.AggregateAvg, tracking.AggregateLast},
-		tracking.Bucket{Width: time.Hour}, t0, t2)
+		tracking.Bucket{Width: time.Hour}, t0, t2, false)
 
 	for _, part := range []string{
 		`to_timestamp(floor(extract(epoch from "lastupdatetime") / $3::float8) * $3::float8)`,
@@ -750,5 +750,104 @@ func TestRange_RawIsTruncatedWhenRowsThatRepeatATimeUseUpTheExtraRow(t *testing.
 
 	if !series.Truncated {
 		t.Error("four rows were fetched for a limit of three, which is a truncation")
+	}
+}
+
+// carryingReader is a reader for an entity whose values are carried forward for 75 minutes after their row.
+func carryingReader(t *testing.T) (*Reader, sqlmock.Sqlmock) {
+	t.Helper()
+
+	r, mock := newTestReader(t, nil)
+	r.options.CarryForwardLimit = 75 * time.Minute
+
+	return r, mock
+}
+
+func hourOf(minutes int) time.Time { return t0.Add(time.Duration(minutes) * time.Minute) }
+
+func TestRange_BucketedCarriesTheLastValueForwardAcrossBucketsWithNoRowUntilItIsTooOld(t *testing.T) {
+	r, mock := carryingReader(t)
+
+	mock.ExpectQuery(`^SELECT \(SELECT "setpoint"`).WillReturnRows(sqlmock.NewRows([]string{"s"}).AddRow(20.0))
+	// The row the range starts carrying forward: at 11:30, with a temperature and no change of the setpoint.
+	mock.ExpectQuery(`^SELECT "lastupdatetime", "temperature", "setpoint" FROM "thermo" WHERE "lastupdatetime" < \$1 AND "lastupdatetime" >= \$2`).
+		WillReturnRows(sqlmock.NewRows([]string{"t", "temperature", "setpoint"}).AddRow(hourOf(-30), 17.0, nil))
+	// Eight buckets of 15 minutes from 12:00, and the only row of them is in the second, at 12:20.
+	mock.ExpectQuery(`max\("lastupdatetime"\).*GROUP BY 1 ORDER BY 1`).
+		WillReturnRows(sqlmock.NewRows([]string{"b", "n", "last", "avg", "setpoint"}).AddRow(hourOf(15), 1, hourOf(20), 18.0, nil))
+
+	result := r.Range(context.Background(), tracking.RangeQuery{
+		From: t0, To: hourOf(105),
+		Fields: []tracking.SeriesField{
+			{Field: "Temperature", Aggregate: tracking.AggregateAvg},
+			{Field: "Setpoint", Aggregate: tracking.AggregateLast},
+		},
+		Bucket: tracking.Bucket{Width: 15 * time.Minute},
+	})
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	series := result.Result
+
+	if len(series.Times) != 8 {
+		t.Fatalf("expected 8 buckets, got %v", series.Times)
+	}
+
+	// 12:00 holds the 11:30 row's 17. From 12:20 the value is 18: at 13:30 it is 70 minutes old, and at 13:45 it is 85, too old.
+	if want := []any{17.0, 18.0, 18.0, 18.0, 18.0, 18.0, 18.0, nil}; !reflect.DeepEqual(series.Columns[0].Values, want) {
+		t.Errorf("temperature: %v", series.Columns[0].Values)
+	}
+
+	// A setpoint that is stored only when it changes holds since the newest row of any kind, so it is carried from there.
+	if want := []any{20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, nil}; !reflect.DeepEqual(series.Columns[1].Values, want) {
+		t.Errorf("setpoint: %v", series.Columns[1].Values)
+	}
+}
+
+func TestRange_BucketedCarriesNothingBeforeTheFirstRowAndNothingThatIsNotAValue(t *testing.T) {
+	r, mock := carryingReader(t)
+
+	// No row in the 75 minutes before the range.
+	mock.ExpectQuery(`^SELECT "lastupdatetime", "temperature" FROM`).WillReturnRows(sqlmock.NewRows([]string{"t", "temperature"}))
+	mock.ExpectQuery(`GROUP BY 1 ORDER BY 1`).
+		WillReturnRows(sqlmock.NewRows([]string{"b", "n", "last", "count"}).AddRow(hourOf(30), 4, hourOf(40), 4))
+
+	result := r.Range(context.Background(), tracking.RangeQuery{
+		From: t0, To: hourOf(60),
+		Fields: []tracking.SeriesField{{Field: "Temperature", Aggregate: tracking.AggregateCount}},
+		Bucket: tracking.Bucket{Width: 30 * time.Minute},
+	})
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	// The count of the rows of a bucket with none is not the count of the one before.
+	if want := []any{nil, int64(4), nil}; !reflect.DeepEqual(result.Result.Columns[0].Values, want) {
+		t.Errorf("only the bucket with rows has a count: %v", result.Result.Columns[0].Values)
+	}
+}
+
+func TestRange_BucketedWithNoCarryForwardLimitIsAsItWas(t *testing.T) {
+	r, mock := newTestReader(t, nil)
+
+	// No lookup of a row before the range, and no time column in the buckets.
+	mock.ExpectQuery(`GROUP BY 1 ORDER BY 1`).
+		WillReturnRows(sqlmock.NewRows([]string{"b", "n", "avg"}).AddRow(hourOf(30), 3, 18.0))
+
+	result := r.Range(context.Background(), tracking.RangeQuery{
+		From: t0, To: hourOf(60),
+		Fields: []tracking.SeriesField{{Field: "Temperature", Aggregate: tracking.AggregateAvg}},
+		Bucket: tracking.Bucket{Width: 30 * time.Minute},
+	})
+
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+
+	if want := []any{nil, 18.0, nil}; !reflect.DeepEqual(result.Result.Columns[0].Values, want) {
+		t.Errorf("an empty bucket is empty: %v", result.Result.Columns[0].Values)
 	}
 }

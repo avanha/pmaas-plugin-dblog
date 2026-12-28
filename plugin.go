@@ -350,7 +350,7 @@ func (p *plugin) newHistoryRepo(entityId string, trackingConfig tracking.Config)
 		return nil
 	}
 
-	historyReader, err := reader.New(p.readDb, reader.Postgres{}, entitySchema, reader.Options{Limiter: p.restoreLimiter})
+	historyReader, err := reader.New(p.readDb, reader.Postgres{}, entitySchema, reader.Options{Limiter: p.restoreLimiter, CarryForwardLimit: trackingConfig.CarryForwardLimit})
 
 	if err != nil {
 		p.log.Warn("entity will not be given history", "entity", entityId, "error", err)

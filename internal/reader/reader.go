@@ -20,6 +20,9 @@ type Options struct {
 	MaxRows int
 	// QueryTimeout bounds each database query.
 	QueryTimeout time.Duration
+	// CarryForwardLimit is how long a value is carried forward past its row, for a bucketed range (see
+	// tracking.Config.CarryForwardLimit). Zero carries nothing forward.
+	CarryForwardLimit time.Duration
 	// Limiter limits the queries that restore entities' state. It is shared by the readers of all the entities, since
 	// it is the read pool they share that it protects. Nil means no limit.
 	Limiter *Limiter
@@ -453,6 +456,57 @@ func bucketStarts(bucket tracking.Bucket, from time.Time, to time.Time, limit in
 	return starts, false, nil
 }
 
+// carriedValue is the latest value of a column, and the time of the row it is from.
+type carriedValue struct {
+	value any
+	at    time.Time
+}
+
+// carriesAcross says whether an aggregate is a value that can be carried across a bucket with no row of its own: a count or a sum of
+// nothing is not the previous one.
+func carriesAcross(aggregate tracking.Aggregate) bool {
+	switch aggregate {
+	case tracking.AggregateAvg, tracking.AggregateMin, tracking.AggregateMax, tracking.AggregateLast:
+		return true
+	}
+
+	return false
+}
+
+// carriedBefore reads the newest row before a time, if it is no older than the carry-forward limit, for a range that starts while
+// that row's values are still carried forward. It returns the value of each field in it, by position, and the time of the row, which is zero if there is no such row.
+func (r *Reader) carriedBefore(ctx context.Context, fields []*schema.Field, before time.Time) ([]carriedValue, time.Time, error) {
+	carried := make([]carriedValue, len(fields))
+	query, args := lastRowQuery(r.dialect, r.entity, fields, before, before.Add(-r.options.CarryForwardLimit))
+	rows, cancel, err := r.query(ctx, query, args)
+
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+
+	defer cancel()
+	defer rows.Close()
+
+	var lastRow time.Time
+
+	err = scanAll(rows, len(fields)+1, func(row []any) error {
+		lastRow, _ = row[0].(time.Time)
+
+		for i := range fields {
+			if row[i+1] != nil {
+				carried[i] = carriedValue{value: row[i+1], at: lastRow}
+			}
+		}
+
+		return nil
+	})
+
+	return carried, lastRow, err
+}
+
+// bucketedRange groups the rows into buckets. A bucket with no row has no data, unless the entity sets a carry-forward limit
+// (Options.CarryForwardLimit): then it has the previous value of each column, if the last row with a value is no older than the limit
+// when the bucket starts. What is carried is the value the previous bucket had, which for an average is its average.
 func (r *Reader) bucketedRange(ctx context.Context, fields []*schema.Field, query tracking.RangeQuery, to time.Time, limit int) (tracking.Series, error) {
 	series := newSeries(query)
 	starts, truncated, err := bucketStarts(query.Bucket, query.From, to, limit)
@@ -473,7 +527,20 @@ func (r *Reader) bucketedRange(ctx context.Context, fields []*schema.Field, quer
 		aggregates[i] = requested.Aggregate
 	}
 
-	sql, args := bucketQuery(r.dialect, r.entity, fields, aggregates, query.Bucket, query.From, to)
+	carryLimit := r.options.CarryForwardLimit
+	carrying := carryLimit > 0
+	carried := make([]carriedValue, len(fields))
+	var lastRow time.Time
+
+	if carrying {
+		carried, lastRow, err = r.carriedBefore(ctx, fields, query.From)
+
+		if err != nil {
+			return series, err
+		}
+	}
+
+	sql, args := bucketQuery(r.dialect, r.entity, fields, aggregates, query.Bucket, query.From, to, carrying)
 	rows, cancel, err := r.query(ctx, sql, args)
 
 	if err != nil {
@@ -484,16 +551,28 @@ func (r *Reader) bucketedRange(ctx context.Context, fields []*schema.Field, quer
 	defer rows.Close()
 
 	type bucketRow struct {
-		count  int64
-		values []any
+		count   int64
+		lastRow time.Time
+		values  []any
 	}
 
 	found := make(map[int64]bucketRow)
+	first := 2
 
-	err = scanAll(rows, len(fields)+2, func(row []any) error {
+	if carrying {
+		first = 3
+	}
+
+	err = scanAll(rows, len(fields)+first, func(row []any) error {
 		start, _ := row[0].(time.Time)
 		count, _ := row[1].(int64)
-		found[start.Unix()] = bucketRow{count: count, values: row[2:]}
+		bucket := bucketRow{count: count, values: row[first:]}
+
+		if carrying {
+			bucket.lastRow, _ = row[2].(time.Time)
+		}
+
+		found[start.Unix()] = bucket
 
 		return nil
 	})
@@ -513,7 +592,26 @@ func (r *Reader) bucketedRange(ctx context.Context, fields []*schema.Field, quer
 		row, ok := found[start.Unix()]
 
 		if !ok {
-			// No rows in the bucket: no data, which is not the same as no change.
+			// No rows in the bucket: no data, which is not the same as no change, unless values are carried forward.
+			if carrying {
+				for i, field := range fields {
+					if !carriesAcross(aggregates[i]) {
+						continue
+					}
+
+					previous := carried[i]
+
+					if isOnChange(field) {
+						// A row that has no value for it did not change it, so it has carried since the newest row of any kind.
+						previous = carriedValue{value: carry[field.Column], at: lastRow}
+					}
+
+					if previous.value != nil && !previous.at.IsZero() && start.Sub(previous.at) <= carryLimit {
+						series.Columns[i].Values[position] = previous.value
+					}
+				}
+			}
+
 			continue
 		}
 
@@ -526,9 +624,15 @@ func (r *Reader) bucketedRange(ctx context.Context, fields []*schema.Field, quer
 				} else {
 					carry[field.Column] = value
 				}
+			} else if carrying && value != nil && carriesAcross(aggregates[i]) {
+				carried[i] = carriedValue{value: value, at: row.lastRow}
 			}
 
 			series.Columns[i].Values[position] = value
+		}
+
+		if carrying {
+			lastRow = row.lastRow
 		}
 	}
 

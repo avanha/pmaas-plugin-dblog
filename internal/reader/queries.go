@@ -155,6 +155,25 @@ func rowsQuery(dialect Dialect, entity *schema.Entity, fields []*schema.Field, f
 	return query, b.args
 }
 
+// lastRowQuery selects the newest row before a time and not before another, with the time of the row first and then the given
+// fields. It is the row whose values a range that starts after it is still carrying forward.
+func lastRowQuery(dialect Dialect, entity *schema.Entity, fields []*schema.Field, before time.Time, notBefore time.Time) (string, []any) {
+	b := newBuilder(dialect, entity)
+	beforeParam := b.param(before)
+	notBeforeParam := b.param(notBefore)
+
+	columns := b.timeColumn()
+
+	if len(fields) > 0 {
+		columns += ", " + joinColumns(fields, b, "")
+	}
+
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s < %s AND %s >= %s ORDER BY %s LIMIT 1",
+		columns, b.table(), b.timeColumn(), beforeParam, b.timeColumn(), notBeforeParam, b.newestFirst())
+
+	return query, b.args
+}
+
 // runEventsQuery selects the newest `limit` rows of the run table up to a time, oldest first. The rows are few: two for each
 // start of the server.
 func runEventsQuery(dialect Dialect, to time.Time, limit int) (string, []any) {
@@ -222,9 +241,10 @@ func aggregateExpression(b *builder, field *schema.Field, aggregate tracking.Agg
 }
 
 // bucketQuery groups the rows in [from, to] into buckets and aggregates the fields. The first column is the start of
-// the bucket, the second the number of rows in it, then one column per field, in the order given.
+// the bucket, the second the number of rows in it, then, if withLastRow, the time of the newest row in it, then one column
+// per field, in the order given.
 func bucketQuery(dialect Dialect, entity *schema.Entity, fields []*schema.Field, aggregates []tracking.Aggregate,
-	bucket tracking.Bucket, from time.Time, to time.Time) (string, []any) {
+	bucket tracking.Bucket, from time.Time, to time.Time, withLastRow bool) (string, []any) {
 	b := newBuilder(dialect, entity)
 	fromParam := b.param(from)
 	toParam := b.param(to)
@@ -238,6 +258,10 @@ func bucketQuery(dialect Dialect, entity *schema.Entity, fields []*schema.Field,
 	}
 
 	columns := []string{bucketExpr, "count(*)"}
+
+	if withLastRow {
+		columns = append(columns, "max("+b.timeColumn()+")")
+	}
 
 	for i, field := range fields {
 		columns = append(columns, aggregateExpression(b, field, aggregates[i]))
