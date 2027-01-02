@@ -103,7 +103,7 @@ func onChangeOf(fields []*schema.Field) []*schema.Field {
 func asOfQuery(dialect Dialect, entity *schema.Entity, at time.Time, lookbackStart time.Time) (string, []any) {
 	b := newBuilder(dialect, entity)
 	atParam := b.param(at)
-	lookbackParam := b.param(lookbackStart)
+	var lookbackParam string
 
 	columns := make([]string, len(entity.Fields))
 
@@ -112,6 +112,10 @@ func asOfQuery(dialect Dialect, entity *schema.Entity, at time.Time, lookbackSta
 		column := "r." + b.q(field.Column)
 
 		if isOnChange(field) {
+			// An entity with no onchange fields has no lookback placeholder.
+			if lookbackParam == "" {
+				lookbackParam = b.param(lookbackStart)
+			}
 			column = fmt.Sprintf("COALESCE(%s, %s)", column, b.latestValue(field.Column, "<=", atParam, lookbackParam))
 		}
 

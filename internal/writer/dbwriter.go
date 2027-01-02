@@ -299,7 +299,8 @@ func (w *DbWriter) processTableOperation(operation *TableOperation, dbStatus *db
 }
 
 func (w *DbWriter) processTableCreateIfNotExists(operation *TableOperation, dbStatus *dbConnectionStatus) (*TableContext, error) {
-	// In PostgreSQL table names are created in lowercase, and we need to search for them by lowercase.
+	// Keep the lowercase name used by the history reader. Quote it as one
+	// identifier in statements, but pass the name itself to catalog queries.
 	tableName := strings.ToLower(operation.Name)
 
 	tableContext := TableContext{
@@ -370,8 +371,9 @@ func (w *DbWriter) ensureTimeIndex(tableName string, columns []Column, dbStatus 
 		return nil
 	}
 
-	ddl := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s_%s_idx ON %s (%s);",
-		tableName, strings.ToLower(timeColumn), tableName, timeColumn)
+	indexName := tableName + "_" + strings.ToLower(timeColumn) + "_idx"
+	ddl := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s);",
+		pq.QuoteIdentifier(indexName), pq.QuoteIdentifier(tableName), timeColumn)
 
 	_, err := w.db.ExecContext(w.ctx, ddl)
 
@@ -414,9 +416,7 @@ func (w *DbWriter) calcColumnDeclarations(columns []Column) ([]columnWithDeclara
 func (w *DbWriter) tableExists(tableName string, dbStatus *dbConnectionStatus) (bool, error) {
 	rows, err := w.db.QueryContext(
 		w.ctx,
-		fmt.Sprintf(
-			"SELECT COUNT(*) FROM information_schema.tables WHERE table_name = '%s'",
-			tableName))
+		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1", tableName)
 
 	if err != nil {
 		return false, w.handleDbError(
@@ -459,7 +459,9 @@ func (w *DbWriter) tableContainsAllColumns(
 	tableName string,
 	columns []columnWithDeclaration,
 	dbStatus *dbConnectionStatus) ([]columnWithDeclaration, error) {
-	rows, err := w.db.QueryContext(w.ctx, fmt.Sprintf("SELECT column_name, data_type, character_maximum_length, is_nullable FROM information_schema.columns WHERE table_name = '%s'", tableName))
+	rows, err := w.db.QueryContext(w.ctx,
+		"SELECT column_name, data_type, character_maximum_length, is_nullable FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1",
+		tableName)
 
 	if err != nil {
 		return nil,
@@ -609,7 +611,7 @@ func (w *DbWriter) addTableColumns(tableContext *TableContext, tableName string,
 		columns += fmt.Sprintf("\tADD COLUMN %s %s", column.column.Name, columnType)
 	}
 
-	ddl := fmt.Sprintf("ALTER TABLE %s\n%s;", tableName, columns)
+	ddl := fmt.Sprintf("ALTER TABLE %s\n%s;", pq.QuoteIdentifier(tableName), columns)
 	w.log.Debug("adding columns to table", "table", tableName, "ddl", ddl)
 	// Implement, PostgreSQL syntax:
 	// ALTER TABLE table_name
@@ -648,7 +650,7 @@ func (w *DbWriter) buildInsertStatement(tableName string, columns []Column) stri
 		values += fmt.Sprintf("$%d", i+1)
 	}
 
-	return fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s);", tableName, names, values)
+	return fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s);", pq.QuoteIdentifier(tableName), names, values)
 }
 
 func (w *DbWriter) calculateHasOnChangeColumns(columns []Column) bool {
@@ -675,7 +677,7 @@ func (w *DbWriter) createTable(tableName string, columns []Column, dbStatus *dbC
 		tableColumns += fmt.Sprintf(",\n\t%s %s", column.Name, columnType)
 	}
 
-	ddl := fmt.Sprintf("CREATE TABLE %s (\n%s\n);", tableName, tableColumns)
+	ddl := fmt.Sprintf("CREATE TABLE %s (\n%s\n);", pq.QuoteIdentifier(tableName), tableColumns)
 
 	_, err := w.db.ExecContext(w.ctx, ddl)
 
