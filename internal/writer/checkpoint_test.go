@@ -112,7 +112,7 @@ func TestDbWriter_onChangeColumn_aFailedInsertDoesNotCountAsACheckpoint(t *testi
 var errPermissionDenied = errors.New("permission denied")
 
 var existingTableColumnsQuery = regexp.QuoteMeta(
-	"SELECT column_name, data_type, character_maximum_length, is_nullable FROM information_schema.columns WHERE table_name = 'mocktable'")
+	"SELECT column_name, data_type, character_maximum_length, is_nullable FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1")
 
 func TestDbWriter_existingTableMissingColumn_addsItAsNullableAndCreatesTheTimeIndex(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -123,10 +123,10 @@ func TestDbWriter_existingTableMissingColumn_addsItAsNullableAndCreatesTheTimeIn
 			Column{Name: "Added_Value", DataType: DataTypeInt, Nullable: false})
 
 		state.dbMock.
-			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).
+			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).WithArgs("mocktable").
 			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 		state.dbMock.
-			ExpectQuery(existingTableColumnsQuery).
+			ExpectQuery(existingTableColumnsQuery).WithArgs("mocktable").
 			WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_type", "character_maximum_length", "is_nullable"}).
 				AddRow("int_value", "integer", nil, "NO").
 				AddRow("string_value", "character varying", 255, "YES").
@@ -134,10 +134,10 @@ func TestDbWriter_existingTableMissingColumn_addsItAsNullableAndCreatesTheTimeIn
 				AddRow("lastupdatetime", "timestamp with time zone", nil, "NO"))
 		// The new column has to allow NULL: the rows already in the table cannot have a value for it.
 		state.dbMock.
-			ExpectExec(regexp.QuoteMeta("ADD COLUMN Added_Value INT;")).
+			ExpectExec(regexp.QuoteMeta(`ALTER TABLE "mocktable" ADD COLUMN Added_Value INT;`)).
 			WillReturnResult(sqlmock.NewResult(0, 0))
 		state.dbMock.
-			ExpectExec(regexp.QuoteMeta("CREATE INDEX IF NOT EXISTS mocktable_lastupdatetime_idx ON mocktable (LastUpdateTime);")).
+			ExpectExec(regexp.QuoteMeta(`CREATE INDEX IF NOT EXISTS "mocktable_lastupdatetime_idx" ON "mocktable" (LastUpdateTime);`)).
 			WillReturnResult(sqlmock.NewResult(0, 0))
 		state.dbMock.ExpectClose() // no transaction ran, so only one connection was opened
 
@@ -164,11 +164,11 @@ func TestDbWriter_newTableWithTimeColumn_createsTheTimeIndex(t *testing.T) {
 		tableColumns = append(tableColumns, Column{Name: "LastUpdateTime", DataType: DataTypeTimestamp})
 
 		state.dbMock.
-			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).
+			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).WithArgs("mocktable").
 			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
-		state.dbMock.ExpectExec("CREATE TABLE mocktable").WillReturnResult(sqlmock.NewResult(0, 0))
+		state.dbMock.ExpectExec(`CREATE TABLE "mocktable"`).WillReturnResult(sqlmock.NewResult(0, 0))
 		state.dbMock.
-			ExpectExec(regexp.QuoteMeta("CREATE INDEX IF NOT EXISTS mocktable_lastupdatetime_idx ON mocktable (LastUpdateTime);")).
+			ExpectExec(regexp.QuoteMeta(`CREATE INDEX IF NOT EXISTS "mocktable_lastupdatetime_idx" ON "mocktable" (LastUpdateTime);`)).
 			WillReturnResult(sqlmock.NewResult(0, 0))
 		state.dbMock.ExpectClose() // no transaction ran, so only one connection was opened
 
@@ -195,9 +195,9 @@ func TestDbWriter_timeIndexFailure_isLoggedAndDoesNotFailTheTable(t *testing.T) 
 		tableColumns = append(tableColumns, Column{Name: "LastUpdateTime", DataType: DataTypeTimestamp})
 
 		state.dbMock.
-			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).
+			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).WithArgs("mocktable").
 			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
-		state.dbMock.ExpectExec("CREATE TABLE mocktable").WillReturnResult(sqlmock.NewResult(0, 0))
+		state.dbMock.ExpectExec(`CREATE TABLE "mocktable"`).WillReturnResult(sqlmock.NewResult(0, 0))
 		state.dbMock.ExpectExec("CREATE INDEX").WillReturnError(errPermissionDenied)
 		state.dbMock.ExpectClose() // no transaction ran, so only one connection was opened
 
@@ -209,6 +209,38 @@ func TestDbWriter_timeIndexFailure_isLoggedAndDoesNotFailTheTable(t *testing.T) 
 
 		if response.Error != nil {
 			t.Fatalf("an index failure must not fail the table: %v", response.Error)
+		}
+	})
+}
+
+func TestDbWriter_quotesTheWholeEntityName(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		state := setup(t)
+		request := state.createTableRequest()
+		request.TableOperation.Name = `Pat's "Office"`
+		request.TableOperation.Columns = []Column{{Name: "LastUpdateTime", DataType: DataTypeTimestamp}}
+
+		state.dbMock.ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).
+			WithArgs(`pat's "office"`).
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+		state.dbMock.ExpectExec(regexp.QuoteMeta(`CREATE TABLE "pat's ""office""" (`)).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		state.dbMock.ExpectExec(regexp.QuoteMeta(
+			`CREATE INDEX IF NOT EXISTS "pat's ""office""_lastupdatetime_idx" ON "pat's ""office""" (LastUpdateTime);`)).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		state.dbMock.ExpectClose()
+
+		state.requestCh <- request
+		response := <-request.ResponseCh
+		state.stopDbWriter()
+		if response.Error != nil {
+			t.Fatal(response.Error)
+		}
+		if got, want := response.Context.insertStatement, `INSERT INTO "pat's ""office""" (LastUpdateTime) VALUES ($1);`; got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+		if err := state.dbMock.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
 		}
 	})
 }

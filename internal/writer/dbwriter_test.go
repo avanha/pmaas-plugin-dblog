@@ -29,14 +29,14 @@ type TestData struct {
 const insertStatement = "INSERT INTO mockTable"
 
 // The whitespace here is important
-const createTableStatement = `CREATE TABLE mocktable (
+const createTableStatement = `CREATE TABLE "mocktable" (
         	id BIGSERIAL PRIMARY KEY,
         	int_value INT NOT NULL,
         	string_value VARCHAR(255),
         	on_change_string_value VARCHAR(255)
         );`
 
-const selectTableCountStatement = `SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'mocktable'`
+const selectTableCountStatement = `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1`
 
 var columns = []Column{
 	{
@@ -443,7 +443,7 @@ func TestDbWriter_createTableFailsWithRetriableError_dataInsertFailsWithMissingT
 
 		// Table Create
 		state.dbMock.
-			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).WillReturnError(net.UnknownNetworkError("mock network error"))
+			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).WithArgs("mocktable").WillReturnError(net.UnknownNetworkError("mock network error"))
 
 		// Data Insert
 		state.dbMock.ExpectBegin()
@@ -452,7 +452,7 @@ func TestDbWriter_createTableFailsWithRetriableError_dataInsertFailsWithMissingT
 
 		// Table Create Retry
 		state.dbMock.
-			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).
+			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).WithArgs("mocktable").
 			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 		state.dbMock.
 			ExpectExec(regexp.QuoteMeta(createTableStatement)).
@@ -553,13 +553,13 @@ func TestDbWriter_createTableRequestFailsWithRetryableError_succeedsOnTimerRetry
 	synctest.Test(t, func(t *testing.T) {
 		state := setup(t)
 		state.dbMock.
-			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).
+			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).WithArgs("mocktable").
 			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 		state.dbMock.
 			ExpectExec(regexp.QuoteMeta(createTableStatement)).
 			WillReturnError(net.UnknownNetworkError("mock network error"))
 		state.dbMock.
-			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).
+			ExpectQuery(regexp.QuoteMeta(selectTableCountStatement)).WithArgs("mocktable").
 			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 		state.dbMock.
 			ExpectExec(regexp.QuoteMeta(createTableStatement)).

@@ -56,6 +56,16 @@ func newTestReader(t *testing.T, restore tracking.RestoreFunc) (*Reader, sqlmock
 	return r, mock
 }
 
+func TestAsOfQuery_WithoutOnChangeFieldsOnlyBindsTheSampleTime(t *testing.T) {
+	r, _ := newTestReader(t, nil)
+	entity := r.entity.Restricted(map[string]bool{"temperature": true, "lastupdatetime": true})
+	query, args := asOfQuery(Postgres{}, entity, t2, t2.Add(-time.Hour))
+
+	if strings.Contains(query, "$2") || len(args) != 1 || args[0] != t2 {
+		t.Fatalf("expected only the sample time, got %s with %v", query, args)
+	}
+}
+
 func TestAsOfQuery_FillsOnChangeColumnsFromTheNewestRowThatHasOne(t *testing.T) {
 	r, _ := newTestReader(t, nil)
 	query, args := asOfQuery(Postgres{}, r.entity, t2, t2.Add(-time.Hour))
